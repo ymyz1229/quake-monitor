@@ -19,6 +19,10 @@ const state = {
   chinaBorders: null,
   isMobile: false,
   isDetailOpen: false,  // 标记详情弹窗是否打开
+  newsOpen: false,      // 官方报道面板是否展开
+  newsCount: 0,         // 官方报道条数
+  selectedEq: null,     // 当前详情对应的地震数据（用于弹窗跟随定位）
+  popupTrackerId: null, // 详情弹窗跟随定位的动画帧句柄
   autoRotateTimeout: null,  // 自动旋转恢复计时器
   mapMode: '3d',  // 当前地图模式: '3d' | '2d'
   map2d: null,    // Mapbox GL JS 2D地图实例
@@ -45,12 +49,15 @@ const API_CONFIG = {
   chinaBorder: 'https://geojson.cn/api/data/china.json',
   chinaProvinces: 'https://geojson.cn/api/data/china-provinces.json',
   // 备用世界边界数据（如果主源失败）
-  worldBordersBackup: 'https://raw.githubusercontent.com/datasets/geo-boundaries-world-110m/master/countries.geojson'
+  worldBordersBackup: 'https://raw.githubusercontent.com/datasets/geo-boundaries-world-110m/master/countries.geojson',
+  // 全球海岸线（Natural Earth 1:110m 陆地边界，TopoJSON）
+  coastlines: 'https://unpkg.com/world-atlas@2/land-110m.json'
 };
 
 // Mapbox 配置
 const MAPBOX_CONFIG = {
-  accessToken: 'pk.eyJ1IjoieW15ejEyMjkiLCJhIjoiY2o0cGJwcnVtMjJwMjJ3bDg2cmljcjB0cSJ9.XDj00jLjjSAn0WndffY3pw',
+  // 由 /api/config（Vercel 环境变量）或本地 config.local.js 注入，避免硬编码在仓库中
+  accessToken: '',
   // Mapbox 自定义样式
   customStyle: 'mapbox://styles/ymyz1229/ckkosb2ly0byy17s1kuonk3gg',
   // Mapbox 卫星影像纹理（全球等距柱状投影）
@@ -76,16 +83,18 @@ async function init() {
     await initGlobe();
     console.log('3D地球初始化完成');
 
-    console.log('3.5. 初始化2D地图...');
-    initMap2D();
-    console.log('2D地图初始化完成');
+    // 2D 地图改为首次切换到 2D 模式时再加载，缩短 3D 首屏时间
+    console.log('3.5. 2D地图改为按需加载');
 
     // 地球显示后立即隐藏全屏loading
     showLoading(false);
 
-    console.log('4. 加载边界数据...');
+    console.log('4. 加载边界与海岸线数据...');
     loadBorderData().catch(err => {
       console.warn('边界数据加载失败:', err);
+    });
+    loadCoastlines().catch(err => {
+      console.warn('海岸线加载失败:', err);
     });
 
     console.log('5. 加载地震数据...');
@@ -94,6 +103,10 @@ async function init() {
 
     console.log('6. 启动定时刷新...');
     startAutoRefresh();
+
+    console.log('7. 加载官方报道...');
+    loadNews();
+    setInterval(loadNews, 10 * 60 * 1000);
 
     console.log('=== 应用初始化完成 ===');
   } catch (error) {
@@ -124,7 +137,40 @@ function setDefaultDates() {
 }
 
 function formatDate(date) {
-  return date.toISOString().split('T')[0];
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/**
+ * 按本地时区解析 <input type="date"> 的值
+ * 直接用 new Date('YYYY-MM-DD') 会按 UTC 零点解析，国内会偏差 8 小时
+ * @param {string} value - YYYY-MM-DD
+ * @param {boolean} endOfDay - 是否取当天 23:59:59.999
+ * @returns {number|null} 时间戳
+ */
+function parseDateInput(value, endOfDay = false) {
+  if (!value) return null;
+  const parts = value.split('-').map(Number);
+  if (parts.length !== 3 || parts.some(n => !Number.isFinite(n))) return null;
+  const [y, m, d] = parts;
+  return endOfDay
+    ? new Date(y, m - 1, d, 23, 59, 59, 999).getTime()
+    : new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+}
+
+/**
+ * 判断经纬度是否有效
+ * 注意：不能写成 !lat || !lng，否则纬度 0°（赤道）会被误判为无效
+ */
+function isValidCoordinate(lat, lng) {
+  if (lat === null || lat === undefined || lat === '' || lng === null || lng === undefined || lng === '') {
+    return false;
+  }
+  const la = Number(lat);
+  const ln = Number(lng);
+  return Number.isFinite(la) && Number.isFinite(ln) && Math.abs(la) <= 90 && Math.abs(ln) <= 180;
 }
 
 /**
@@ -192,6 +238,52 @@ async function loadBorderData() {
   } catch (e) {
     console.warn('中国边界数据加载失败:', e);
   }
+}
+
+/**
+ * 加载全球海岸线并绘制到 3D 地球
+ * 使用 Natural Earth 1:110m 陆地数据（TopoJSON），只画外环，避免把内陆湖当成海岸线
+ */
+async function loadCoastlines() {
+  if (!window.topojson || !state.globe) return;
+
+  const response = await fetch(API_CONFIG.coastlines);
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+
+  const topology = await response.json();
+  const land = window.topojson.feature(topology, topology.objects.land);
+  if (!land) return;
+
+  // world-atlas 的 land 是 GeometryCollection，feature() 返回 FeatureCollection
+  const features = land.type === 'FeatureCollection' ? land.features : [land];
+
+  const coastGroup = new THREE.Group();
+  const material = new THREE.LineBasicMaterial({
+    color: 0x6fe3ff,
+    transparent: true,
+    opacity: 0.55
+  });
+
+  let count = 0;
+  features.forEach((feature) => {
+    const geometry = feature.geometry;
+    if (!geometry) return;
+
+    const polygons = geometry.type === 'MultiPolygon'
+      ? geometry.coordinates
+      : [geometry.coordinates];
+
+    polygons.forEach((polygon) => {
+      if (!polygon || !polygon[0] || polygon[0].length < 2) return;
+      const points = polygon[0].map(([lng, lat]) => latLngToVector3(lat, lng, 1.004));
+      coastGroup.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(points), material));
+      count++;
+    });
+  });
+
+  state.globe.coastlinesGroup = coastGroup;
+  state.globe.earthGroup.add(coastGroup);
+  console.log(`✓ 全球海岸线加载完成（${count} 个陆地轮廓）`);
 }
 
 /**
@@ -346,78 +438,27 @@ async function initGlobe() {
   scene.add(earthGroup);
   
   // 创建增强版地球
-  const earthGeometry = new THREE.SphereGeometry(1, 128, 128);
+  const earthGeometry = new THREE.SphereGeometry(1, 96, 64);
   
   // 加载卫星影像纹理
   const textureLoader = new THREE.TextureLoader();
   
-  // 卫星影像纹理源（按优先级排序）
-  const textureUrls = [
-    // 1. ESRI World Imagery (高质量卫星影像，公开访问)
-    'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/0/0/0',
-    // 2. NASA Blue Marble (备用)
-    'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&LAYERS=BlueMarble_ShadedRelief_Bathymetry&VERSION=1.1.1&FORMAT=image/jpeg&TRANSPARENT=false&WIDTH=2048&HEIGHT=1024&BBOX=-180,-90,180,90&SRS=EPSG:4326',
-    // 3. CartoDB Dark Matter (暗色底图)
-    'https://cartodb-basemaps-a.global.ssl.fastly.net/dark_all/0/0/0.png',
-    // 4. 原始 Blue Marble
-    'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg'
-  ];
+  // 地形凹凸纹理源在 applyEarthTextures 中使用（异步加载）
   
-  // 地形凹凸纹理
-  const bumpMapUrls = [
-    'https://unpkg.com/three-globe/example/img/earth-topology.png',
-    'https://raw.githubusercontent.com/vasturiano/three-globe/master/example/img/earth-topology.png'
-  ];
-  
-  let earthMaterial;
-  
-  try {
-    // 加载卫星影像纹理
-    const texture = await loadSatelliteTexture(textureLoader);
-    const bumpMap = await loadTexture(textureLoader, bumpMapUrls).catch(() => null);
-    
-    // 卫星影像材质
-    earthMaterial = new THREE.MeshPhongMaterial({
-      map: texture,
-      bumpMap: bumpMap,
-      bumpScale: 0.02,
-      color: 0xffffff,
-      emissive: 0x1a1a2e,
-      emissiveIntensity: 0.1,
-      shininess: 15,
-      specular: new THREE.Color(0x222222)
-    });
-  } catch (error) {
-    console.warn('无法加载卫星影像纹理，使用默认材质:', error);
-    earthMaterial = new THREE.MeshPhongMaterial({
-      color: 0x2a4a7c,
-      emissive: 0x0a1a3e,
-      emissiveIntensity: 0.4,
-      shininess: 20
-    });
-  }
-  
+  // 先用纯色材质立即渲染，纹理加载完成后异步替换（避免首屏被纹理请求阻塞）
+  const earthMaterial = new THREE.MeshPhongMaterial({
+    color: 0x1c3358,
+    emissive: 0x0a1a3e,
+    emissiveIntensity: 0.35,
+    shininess: 15,
+    specular: new THREE.Color(0x222222)
+  });
+
   const earth = new THREE.Mesh(earthGeometry, earthMaterial);
   earthGroup.add(earth);
-  
-  // 添加夜间灯光效果（城市灯光）
-  try {
-    const nightTexture = await loadTexture(textureLoader, [
-      'https://unpkg.com/three-globe/example/img/earth-night.jpg'
-    ]).catch(() => null);
-    
-    if (nightTexture) {
-      const nightGeometry = new THREE.SphereGeometry(1.001, 64, 64);
-      const nightMaterial = new THREE.MeshBasicMaterial({
-        map: nightTexture,
-        transparent: true,
-        opacity: 0.6,
-        blending: THREE.AdditiveBlending
-      });
-      const nightLayer = new THREE.Mesh(nightGeometry, nightMaterial);
-      earthGroup.add(nightLayer);
-    }
-  } catch (e) {}
+
+  // 异步加载卫星影像 + 凹凸图 + 夜景，不阻塞初始化
+  applyEarthTextures(earthMaterial, earthGroup, textureLoader);
   
   // 增强版大气层光晕
   const atmosphereGeometry = new THREE.SphereGeometry(1.15, 64, 64);
@@ -529,6 +570,63 @@ async function initGlobe() {
 /**
  * 初始化2D地图
  */
+/**
+ * 按需加载 Mapbox GL JS（首次切换到 2D 时调用）
+ */
+function loadMapboxScript() {
+  if (window.mapboxgl) return Promise.resolve();
+  if (window.__mapboxPromise) return window.__mapboxPromise;
+
+  window.__mapboxPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.js';
+    script.onload = resolve;
+    script.onerror = () => reject(new Error('Mapbox GL JS 加载失败'));
+    document.head.appendChild(script);
+  });
+
+  return window.__mapboxPromise;
+}
+
+/**
+ * 加载运行时配置（Mapbox public token）
+ * 生产环境：从 /api/config 读取 Vercel 环境变量 MAPBOX_PUBLIC_TOKEN
+ * 本地开发：可在项目根目录放 config.local.js（已加入 .gitignore）设置 window.MAPBOX_PUBLIC_TOKEN
+ */
+async function loadRuntimeConfig() {
+  if (MAPBOX_CONFIG.accessToken) return true;
+
+  // 本地静态服务器开发时，尝试加载可选的 config.local.js
+  if (!window.MAPBOX_PUBLIC_TOKEN && /^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) {
+    await new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = '/config.local.js';
+      script.onload = resolve;
+      script.onerror = resolve;
+      document.head.appendChild(script);
+    });
+  }
+  if (window.MAPBOX_PUBLIC_TOKEN) {
+    MAPBOX_CONFIG.accessToken = window.MAPBOX_PUBLIC_TOKEN;
+    return true;
+  }
+
+  // 线上从环境变量接口读取
+  try {
+    const response = await fetch('/api/config');
+    if (response.ok) {
+      const config = await response.json();
+      if (config && config.mapboxToken) {
+        MAPBOX_CONFIG.accessToken = config.mapboxToken;
+        return true;
+      }
+    }
+  } catch (error) {
+    console.warn('[配置] /api/config 不可用:', error.message);
+  }
+  return false;
+}
+
 async function initMap2D() {
   const container = document.getElementById('map-2d-container');
   if (!container) return;
@@ -540,8 +638,19 @@ async function initMap2D() {
     return;
   }
 
+  // 获取 Mapbox token（来自环境变量，不写入仓库）
+  const configReady = await loadRuntimeConfig();
+  if (!configReady || !MAPBOX_CONFIG.accessToken) {
+    console.error('Mapbox token 未配置，请设置环境变量 MAPBOX_PUBLIC_TOKEN');
+    container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:#ff6b6b;padding:20px;text-align:center;">2D地图配置缺失：请部署时设置 MAPBOX_PUBLIC_TOKEN</div>';
+    return;
+  }
+
   // 设置 Mapbox Access Token
   mapboxgl.accessToken = MAPBOX_CONFIG.accessToken;
+
+  // 清掉加载提示占位
+  container.innerHTML = '';
 
   // 创建 Mapbox 地图实例
   const map = new mapboxgl.Map({
@@ -642,24 +751,27 @@ function createStarField(scene) {
  */
 async function loadSatelliteTexture(loader) {
   // 尝试加载 NASA GIBS Blue Marble（等距柱状投影，最适合球体）
-  const nasaUrl = 'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&LAYERS=BlueMarble_NextGeneration&VERSION=1.3.0&FORMAT=image/jpeg&TRANSPARENT=false&WIDTH=4096&HEIGHT=2048&CRS=EPSG:4326&BBOX=-90,-180,90,180';
+  const nasaUrl = 'https://gibs.earthdata.nasa.gov/wms/epsg4326/best/wms.cgi?SERVICE=WMS&REQUEST=GetMap&LAYERS=BlueMarble_NextGeneration&VERSION=1.3.0&FORMAT=image/jpeg&TRANSPARENT=false&WIDTH=2048&HEIGHT=1024&CRS=EPSG:4326&BBOX=-90,-180,90,180';
   
   try {
-    return await new Promise((resolve, reject) => {
-      loader.load(
-        nasaUrl,
-        (texture) => {
-          // 兼容 Three.js r128 (使用 encoding 而非 colorSpace)
-          if (THREE.sRGBEncoding !== undefined) {
-            texture.encoding = THREE.sRGBEncoding;
-          }
-          console.log('✓ NASA Blue Marble 卫星影像加载成功');
-          resolve(texture);
-        },
-        undefined,
-        (error) => reject(error)
-      );
-    });
+    return await Promise.race([
+      new Promise((resolve, reject) => {
+        loader.load(
+          nasaUrl,
+          (texture) => {
+            // 兼容 Three.js r128 (使用 encoding 而非 colorSpace)
+            if (THREE.sRGBEncoding !== undefined) {
+              texture.encoding = THREE.sRGBEncoding;
+            }
+            console.log('✓ NASA Blue Marble 卫星影像加载成功');
+            resolve(texture);
+          },
+          undefined,
+          (error) => reject(error)
+        );
+      }),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('纹理加载超时')), 15000))
+    ]);
   } catch (e) {
     console.warn('NASA 纹理加载失败，尝试备用源...');
   }
@@ -748,9 +860,56 @@ async function createCanvasSatelliteTexture() {
 }
 
 /**
- * 加载纹理（带备用源）
+ * 异步为地球应用卫星影像、凹凸图和夜景层
+ * 任何一张纹理失败或超时都不影响地球正常显示
  */
-function loadTexture(loader, urls) {
+async function applyEarthTextures(material, group, loader) {
+  try {
+    const texture = await loadSatelliteTexture(loader);
+    if (texture && material) {
+      material.map = texture;
+      material.color.set(0xffffff);
+      material.emissive.set(0x1a1a2e);
+      material.emissiveIntensity = 0.1;
+      material.needsUpdate = true;
+    }
+  } catch (e) {
+    console.warn('卫星影像纹理加载失败，保留纯色地球');
+  }
+
+  loadTexture(loader, [
+    'https://unpkg.com/three-globe/example/img/earth-topology.png',
+    'https://raw.githubusercontent.com/vasturiano/three-globe/master/example/img/earth-topology.png'
+  ])
+    .then((bumpMap) => {
+      if (!bumpMap || !material) return;
+      material.bumpMap = bumpMap;
+      material.bumpScale = 0.02;
+      material.needsUpdate = true;
+    })
+    .catch(() => {});
+
+  loadTexture(loader, ['https://unpkg.com/three-globe/example/img/earth-night.jpg'])
+    .then((nightTexture) => {
+      if (!nightTexture) return;
+      const nightLayer = new THREE.Mesh(
+        new THREE.SphereGeometry(1.001, 64, 64),
+        new THREE.MeshBasicMaterial({
+          map: nightTexture,
+          transparent: true,
+          opacity: 0.6,
+          blending: THREE.AdditiveBlending
+        })
+      );
+      group.add(nightLayer);
+    })
+    .catch(() => {});
+}
+
+/**
+ * 加载纹理（带备用源 + 单个源超时）
+ */
+function loadTexture(loader, urls, timeoutMs = 12000) {
   return new Promise((resolve, reject) => {
     let index = 0;
     
@@ -759,19 +918,38 @@ function loadTexture(loader, urls) {
         reject(new Error('所有纹理源都失败'));
         return;
       }
-      
+
+      let settled = false;
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        fn(arg);
+      };
+      const timer = setTimeout(() => {
+        console.warn(`纹理源 ${index + 1} 超时，尝试下一个...`);
+        if (settled) return;
+        settled = true;
+        index++;
+        tryLoad();
+      }, timeoutMs);
+
       loader.load(
         urls[index],
         (texture) => {
+          if (settled) return;
           // 兼容 Three.js r128
           if (THREE.sRGBEncoding !== undefined) {
             texture.encoding = THREE.sRGBEncoding;
           }
-          resolve(texture);
+          finish(resolve, texture);
         },
         undefined,
-        (error) => {
+        () => {
           console.warn(`纹理源 ${index + 1} 失败，尝试下一个...`);
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
           index++;
           tryLoad();
         }
@@ -969,7 +1147,7 @@ function updateGlobeMarkers(earthquakes) {
   state.globe.ripples = [];
 
   earthquakes.forEach((eq, index) => {
-    if (!eq.latitude || !eq.longitude) return;
+    if (!isValidCoordinate(eq.latitude, eq.longitude)) return;
 
     const marker = createGlobeMarker(eq, index);
     if (marker) {
@@ -991,8 +1169,8 @@ function createGlobeMarker(eq, index) {
   const surfacePos = latLngToVector3(lat, lng, 1);
   const elevatedPos = latLngToVector3(lat, lng, 1.005);
   const color = new THREE.Color(getMagColor(mag));
-  // 固定大小，不随震级变化
-  const size = 0.015;
+  // 固定大小，不随震级变化；比之前缩小约 1/4，避免密集区域糊成一片
+  const size = 0.011;
 
   // 标记组 - 放在抬高后的位置
   const group = new THREE.Group();
@@ -1018,103 +1196,72 @@ function createGlobeMarker(eq, index) {
   dot.userData = { isClickable: true, eq };
   group.add(dot);
 
-  // 外圈光环 - 2D圆环（平贴在地球表面）
-  const ringGeometry = new THREE.RingGeometry(size * 1.3, size * 1.6, 32);
+  // 外圈仅作为点击热区，视觉上保持极淡
+  const ringGeometry = new THREE.RingGeometry(size * 1.25, size * 2.1, 24);
   const ringMaterial = new THREE.MeshBasicMaterial({
     color: color,
     transparent: true,
-    opacity: 0.5,
-    side: THREE.DoubleSide
+    opacity: 0.16,
+    side: THREE.DoubleSide,
+    depthWrite: false
   });
   const ring = new THREE.Mesh(ringGeometry, ringMaterial);
   ring.userData = { isClickable: true, eq };
   group.add(ring);
 
-  // 创建动态涟漪（平贴在地球表面，震级>=3显示）
-  if (mag >= 3) {
-    const rippleCount = Math.min(2, Math.floor(mag / 2));
-    for (let i = 0; i < rippleCount; i++) {
-      createFlatRipple(group, color, size, i, mag);
-    }
-  }
+  // 所有点都显示涟漪，允许相互遮挡；震级越大扩散半径越大
+  createFlatRipple(group, size, color, mag);
 
   return group;
 }
 
 /**
- * 创建平贴涟漪效果（宽度更细）
+ * 创建平贴涟漪：与 2D 地图一致的两道扩散环
+ * 环色与点位一致，但透明度压低，避免密集区域互相干扰
  */
-function createFlatRipple(parentGroup, color, baseSize, index, mag) {
-  // 多个圆环形成涟漪
-  const rings = [];
-  const ringCount = 3;
+function createFlatRipple(parentGroup, baseSize, color, mag) {
+  const innerRadius = baseSize * 1.35;
+  const outerRadius = innerRadius + baseSize * 0.14;
+  // 震级越大，涟漪最大扩散半径越大（M1 约 3 倍，M8 约 6 倍）
+  const maxScale = 2.6 + Math.min(Math.max(mag, 0), 8) * 0.42;
 
-  for (let r = 0; r < ringCount; r++) {
-    // 保持原来的半径比例
-    const innerRadius = baseSize * (1.8 + index * 1.3 + r * 0.35);
-    // 宽度更细：从 0.2 改为 0.08
-    const outerRadius = innerRadius + baseSize * 0.08;
+  if (!state.globe.ripples) state.globe.ripples = [];
 
+  // 两道错开相位的环，模拟 2D 的 rippleExpand 交错扩散
+  [0, 0.5].forEach((phase) => {
     const geometry = new THREE.RingGeometry(innerRadius, outerRadius, 48);
     const material = new THREE.MeshBasicMaterial({
       color: color,
       transparent: true,
-      opacity: 0.5 - index * 0.1,
-      side: THREE.DoubleSide
+      opacity: 0,
+      side: THREE.DoubleSide,
+      depthWrite: false
     });
 
     const ring = new THREE.Mesh(geometry, material);
-    ring.userData = {
-      isRipple: true,
-      baseRadius: innerRadius,
-      index: index,
-      ringIndex: r,
-      phase: (index * 2 + r) * 0.5
-    };
-
-    rings.push(ring);
+    ring.userData.phase = phase;
+    ring.userData.maxScale = maxScale;
     parentGroup.add(ring);
-  }
-
-  // 保存涟漪引用
-  if (!state.globe.ripples) state.globe.ripples = [];
-  state.globe.ripples.push({
-    rings: rings,
-    mag: mag,
-    baseSize: baseSize
+    state.globe.ripples.push(ring);
   });
 }
 
 /**
- * 更新涟漪动画
+ * 更新涟漪动画：外扩 + 淡出，节奏与 2D 的 ease-out 扩散一致
  */
 function updateRippleAnimations() {
   if (!state.globe || !state.globe.ripples) return;
-  
-  const time = Date.now() * 0.001;
-  
-  state.globe.ripples.forEach(ripple => {
-    const speed = 0.8;
-    const cycle = (time * speed) % (Math.PI * 3);
-    
-    ripple.rings.forEach((ring, ringIndex) => {
-      const data = ring.userData;
-      const offset = data.phase;
-      
-      // 涟漪波动
-      const wave = Math.sin(cycle - offset) * 0.5 + 0.5;
-      
-      // 缩放效果 - 向外扩散
-      const scale = 1 + wave * 0.8;
-      ring.scale.set(scale, scale, 1);
-      
-      // 透明度渐变
-      const opacity = (0.6 - data.index * 0.15) * (1 - wave * 0.8);
-      ring.material.opacity = Math.max(0, opacity);
-      
-      // 旋转效果
-      ring.rotation.z = time * 0.1 * (ringIndex % 2 === 0 ? 1 : -1);
-    });
+
+  const duration = 2200;
+  const time = Date.now() % duration;
+
+  state.globe.ripples.forEach((ring) => {
+    const progress = (time / duration + ring.userData.phase) % 1;
+    // ease-out：前段扩散快，后段放缓
+    const eased = 1 - Math.pow(1 - progress, 3);
+    const scale = 1 + eased * (ring.userData.maxScale - 1);
+    ring.scale.set(scale, scale, 1);
+    ring.material.opacity = 0.42 * Math.pow(1 - progress, 1.4);
   });
 }
 
@@ -1126,7 +1273,7 @@ function updateRippleAnimations() {
 function updateMarkerSizes(camera, container) {
   if (!state.globe || !state.globe.markers) return;
 
-  const targetPixelSize = 8; // 目标像素大小
+  const targetPixelSize = 7; // 目标像素大小
   const height = container.clientHeight;
 
   state.globe.markers.forEach(marker => {
@@ -1239,6 +1386,22 @@ async function switchMapMode(mode) {
     console.log('切换到3D模式，聚焦中国区域');
     flyToLocation(35, 105, 2.5);
   } else {
+    // 2D模式：首次进入时按需加载地图引擎
+    if (!state.map2d) {
+      const container = document.getElementById('map-2d-container');
+      if (container) {
+        container.innerHTML = '<div style="display:flex;justify-content:center;align-items:center;height:100%;color:rgba(255,255,255,0.5);font-size:13px;">正在加载 2D 地图...</div>';
+      }
+      try {
+        await loadMapboxScript();
+        await initMap2D();
+      } catch (error) {
+        console.error('2D 地图加载失败:', error);
+        showError('2D 地图加载失败: ' + error.message);
+        return;
+      }
+    }
+
     // 2D模式：恢复保存的视角或默认视角
     const pos = state.viewPosition2d;
     console.log('切换到2D模式，恢复视角:', pos);
@@ -1256,48 +1419,80 @@ async function switchMapMode(mode) {
 }
 
 /**
- * 飞行到指定位置（带偏移，使震中点不被详情弹窗遮挡）
+ * 计算把指定经纬度投影到屏幕指定纵向比例（0=顶部，1=底部）所需的相机位置
+ * 通过绕"垂直于目标点与地轴"的轴旋转相机并二分求解，比固定角度偏移更准确
+ */
+function solveCameraPositionForScreenRatio(lat, lng, distance, targetRatio) {
+  const dir = latLngToVector3(lat, lng, 1).normalize();
+  const markerWorld = latLngToVector3(lat, lng, 1.005);
+  const probeCamera = state.globe.camera.clone();
+
+  const up = new THREE.Vector3(0, 1, 0);
+  let axis = new THREE.Vector3().crossVectors(dir, up);
+  if (axis.lengthSq() < 1e-6) axis.set(1, 0, 0);
+  axis.normalize();
+
+  const ratioAt = (angle) => {
+    const pos = dir.clone().applyAxisAngle(axis, angle).multiplyScalar(distance);
+    probeCamera.position.copy(pos);
+    probeCamera.up.set(0, 1, 0);
+    probeCamera.lookAt(0, 0, 0);
+    probeCamera.updateMatrixWorld(true);
+    const projected = markerWorld.clone().project(probeCamera);
+    return -projected.y * 0.5 + 0.5;
+  };
+
+  // 判断哪个旋转方向能让震中在屏幕上移（屏幕纵向比例变小）
+  const sign = ratioAt(0.3) < 0.5 ? 1 : -1;
+
+  // 二分求解
+  let lo = 0;
+  let hi = 1.2;
+  for (let i = 0; i < 26; i++) {
+    const mid = (lo + hi) / 2;
+    if (ratioAt(sign * mid) > targetRatio) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  return dir.clone().applyAxisAngle(axis, sign * ((lo + hi) / 2)).multiplyScalar(distance);
+}
+
+/**
+ * 计算移动端弹窗打开后，地图可视区域中心对应的纵向比例
+ */
+function getMobileVisibleRatio() {
+  const container = document.getElementById('globe-container');
+  if (!container) return 0.2;
+
+  const rect = container.getBoundingClientRect();
+  const popup = document.getElementById('mobile-detail-popup');
+  // 弹窗为 fixed + 高 66.67%，transform 不影响 offsetHeight
+  const popupHeight = popup ? popup.offsetHeight : window.innerHeight * (2 / 3);
+  const popupTop = window.innerHeight - popupHeight;
+  const visibleHeight = Math.max(80, popupTop - rect.top);
+  const targetY = visibleHeight * 0.5;
+
+  return Math.max(0.08, Math.min(0.45, targetY / rect.height));
+}
+
+/**
+ * 飞行到指定位置，使震中点落在屏幕的目标纵向位置
  * @param {number} lat - 纬度
  * @param {number} lng - 经度
- * @param {number} zoom - 缩放级别
+ * @param {number} zoom - 相机距离
  * @param {boolean} isMobile - 是否为移动端
  */
 function flyToLocationWithOffset(lat, lng, zoom = 2.2, isMobile = true) {
   if (!state.globe) return;
 
-  // 计算震中点的球坐标
-  const phi = (90 - lat) * (Math.PI / 180);
-  const theta = (lng + 180) * (Math.PI / 180);
-
-  let endPos;
-
-  if (isMobile) {
-    // 移动端：详情弹窗从底部弹出（占下半屏）
-    // 需要将相机向下偏移，这样震中点会出现在屏幕上半部分
-    // 相机向下偏移（phi增加），看向地球时，目标点会移向视野上方
-    const offsetPhi = phi + 0.45; // 向下偏移约25度
-
-    const x = -(Math.sin(offsetPhi) * Math.cos(theta)) * zoom;
-    const z = Math.sin(offsetPhi) * Math.sin(theta) * zoom;
-    const y = Math.cos(offsetPhi) * zoom;
-
-    endPos = new THREE.Vector3(x, y, z);
-  } else {
-    // PC端：详情弹窗在中间，右侧面板有列表
-    // 需要将相机向左偏移，这样震中点会出现在屏幕左侧，不被右侧列表遮挡
-    const offsetTheta = theta + 0.35; // 向左偏移约20度
-
-    const x = -(Math.sin(phi) * Math.cos(offsetTheta)) * zoom;
-    const z = Math.sin(phi) * Math.sin(offsetTheta) * zoom;
-    const y = Math.cos(phi) * zoom;
-
-    endPos = new THREE.Vector3(x, y, z);
-  }
-
+  const targetRatio = isMobile ? getMobileVisibleRatio() : 0.5;
+  const endPos = solveCameraPositionForScreenRatio(lat, lng, zoom, targetRatio);
   const startPos = state.globe.camera.position.clone();
 
-  let progress = 0;
-  const duration = 1200;
+  const duration = 1100;
   const startTime = Date.now();
 
   // 停止自动旋转
@@ -1305,8 +1500,7 @@ function flyToLocationWithOffset(lat, lng, zoom = 2.2, isMobile = true) {
 
   function animate() {
     const elapsed = Date.now() - startTime;
-    progress = Math.min(elapsed / duration, 1);
-
+    const progress = Math.min(elapsed / duration, 1);
     const ease = 1 - Math.pow(1 - progress, 4);
 
     state.globe.camera.position.lerpVectors(startPos, endPos, ease);
@@ -1320,56 +1514,155 @@ function flyToLocationWithOffset(lat, lng, zoom = 2.2, isMobile = true) {
 }
 
 /**
- * 2D地图平移到指定位置（带偏移，使震中点不被详情弹窗遮挡）
- * @param {number} lat - 纬度
- * @param {number} lng - 经度
+ * 2D 地图聚焦震中
+ * 移动端通过 offset 把震中放到上方可视区域，避免被底部弹窗遮挡
  */
-function panMap2DToAvoidPopup(lat, lng) {
-  if (!state.map2d) return;
+function focusMap2D(eq, isMobile) {
+  if (!state.map2d || !eq) return;
 
   const map = state.map2d;
-  const zoom = map.getZoom();
-  const isMobile = checkMobile();
+  const zoom = isMobile ? Math.max(map.getZoom(), 4.5) : 8;
 
-  // 获取地图容器的尺寸
-  const containerHeight = map.getContainer().clientHeight;
-  const containerWidth = map.getContainer().clientWidth;
-
-  let targetScreenX, targetScreenY;
-
-  if (isMobile) {
-    // 移动端：弹窗占底部66.67%，将点位放在屏幕上方1/3区域
-    targetScreenY = containerHeight * 0.333;
-    targetScreenX = containerWidth * 0.5;
-  } else {
-    // 桌面端：详情面板在右侧（占360px），将点位放在左侧1/3区域
-    targetScreenY = containerHeight * 0.5;
-    targetScreenX = containerWidth * 0.33;
+  if (!isMobile) {
+    map.flyTo({ center: [eq.longitude, eq.latitude], zoom, duration: 900 });
+    return;
   }
 
-  // 先移动到震中点
-  map.flyTo({ center: [lng, lat], zoom: zoom, duration: 200 });
+  const container = map.getContainer();
+  const containerRect = container.getBoundingClientRect();
+  const popup = document.getElementById('mobile-detail-popup');
+  const popupHeight = popup ? popup.offsetHeight : window.innerHeight * (2 / 3);
+  const popupTop = window.innerHeight - popupHeight;
+  const visibleHeight = Math.max(80, popupTop - containerRect.top);
+  const targetY = visibleHeight * 0.5;
+  const offsetY = targetY - container.clientHeight / 2;
 
-  // 等待第一次移动完成后，调整中心点使震中点显示在目标位置
-  setTimeout(() => {
-    // 计算震中点当前在屏幕上的像素位置
-    const currentPoint = map.project([lng, lat]);
-    const currentCenter = map.getCenter();
+  map.flyTo({
+    center: [eq.longitude, eq.latitude],
+    zoom,
+    offset: [0, offsetY],
+    duration: 900
+  });
+}
 
-    // 计算需要移动的像素距离（从当前位置到目标位置）
-    const deltaY = currentPoint.y - targetScreenY;
-    const deltaX = currentPoint.x - targetScreenX;
+/**
+ * 获取震中在当前地图上的屏幕坐标（相对地图容器）
+ */
+function getEpicenterScreenPoint(eq) {
+  if (!eq) return null;
 
-    // 将像素偏移转换为经纬度偏移
-    // 使用 unproject 计算偏移后的经纬度
-    const targetPoint = map.project(currentCenter);
-    targetPoint.x -= deltaX;
-    targetPoint.y -= deltaY;
-    const targetLngLat = map.unproject(targetPoint);
+  if (state.mapMode === '3d' && state.globe) {
+    const { camera, renderer } = state.globe;
+    const worldPos = latLngToVector3(eq.latitude, eq.longitude, 1.005);
+    const normal = worldPos.clone().normalize();
+    const cameraDir = camera.position.clone().normalize();
+    const facing = normal.dot(cameraDir);
 
-    // 平滑移动到目标中心点
-    map.flyTo({ center: [targetLngLat.lng, targetLngLat.lat], zoom: zoom, duration: 400 });
-  }, 250);
+    const projected = worldPos.clone().project(camera);
+    return {
+      x: (projected.x * 0.5 + 0.5) * renderer.domElement.clientWidth,
+      y: (-projected.y * 0.5 + 0.5) * renderer.domElement.clientHeight,
+      visible: facing > 0.08 && projected.z < 1
+    };
+  }
+
+  if (state.mapMode === '2d' && state.map2d) {
+    const point = state.map2d.project([eq.longitude, eq.latitude]);
+    return { x: point.x, y: point.y, visible: true };
+  }
+
+  return null;
+}
+
+/**
+ * 把详情弹窗定位到震中点旁边（带指向箭头）
+ */
+function positionDetailPopup(eq) {
+  const popup = document.getElementById('detail-popup');
+  const wrapper = document.querySelector('.map-wrapper');
+  if (!popup || !wrapper || !eq) return;
+
+  const point = getEpicenterScreenPoint(eq);
+  if (!point) return;
+
+  const wrapRect = wrapper.getBoundingClientRect();
+  const parentRect = popup.offsetParent
+    ? popup.offsetParent.getBoundingClientRect()
+    : wrapRect;
+
+  const pw = popup.offsetWidth || 380;
+  const ph = popup.offsetHeight || 320;
+  const gap = 20;
+  const edge = 12;
+
+  const clamp = (v, min, max) => Math.max(min, Math.min(v, max));
+  // 只要弹窗能完整放下且不压住震中点即可，间隙可以按空间自动压缩
+  const spaceAbove = point.y - edge;
+  const spaceBelow = wrapRect.height - point.y - edge;
+  const spaceLeft = point.x - edge;
+  const spaceRight = wrapRect.width - point.x - edge;
+
+  let placement;
+  if (spaceAbove >= ph) {
+    placement = 'top';
+  } else if (spaceBelow >= ph) {
+    placement = 'bottom';
+  } else if (spaceLeft >= pw) {
+    placement = 'left';
+  } else if (spaceRight >= pw) {
+    placement = 'right';
+  } else {
+    placement = spaceAbove >= spaceBelow ? 'top' : 'bottom';
+  }
+
+  let left;
+  let top;
+
+  if (placement === 'top' || placement === 'bottom') {
+    left = clamp(point.x - pw / 2, edge, wrapRect.width - pw - edge);
+    top = placement === 'top' ? point.y - ph - gap : point.y + gap;
+    top = clamp(top, edge, wrapRect.height - ph - edge);
+    popup.style.setProperty('--arrow-x', `${clamp(point.x - left, 24, pw - 24)}px`);
+  } else {
+    top = clamp(point.y - ph / 2, edge, wrapRect.height - ph - edge);
+    left = placement === 'left' ? point.x - pw - gap : point.x + gap;
+    left = clamp(left, edge, wrapRect.width - pw - edge);
+    popup.style.setProperty('--arrow-y', `${clamp(point.y - top, 24, ph - 24)}px`);
+  }
+
+  popup.style.left = `${left + (wrapRect.left - parentRect.left)}px`;
+  popup.style.top = `${top + (wrapRect.top - parentRect.top)}px`;
+  popup.dataset.placement = placement;
+  popup.style.opacity = point.visible ? '' : '0';
+  popup.style.pointerEvents = point.visible ? '' : 'none';
+}
+
+/**
+ * 开始让详情弹窗跟随震中（相机旋转 / 地图平移时保持贴合）
+ */
+function startDetailTracking(eq) {
+  stopDetailTracking();
+  state.selectedEq = eq;
+
+  const tick = () => {
+    if (!state.isDetailOpen || !state.selectedEq) {
+      state.popupTrackerId = null;
+      return;
+    }
+    positionDetailPopup(state.selectedEq);
+    state.popupTrackerId = requestAnimationFrame(tick);
+  };
+  state.popupTrackerId = requestAnimationFrame(tick);
+}
+
+/**
+ * 停止详情弹窗跟随
+ */
+function stopDetailTracking() {
+  if (state.popupTrackerId) {
+    cancelAnimationFrame(state.popupTrackerId);
+    state.popupTrackerId = null;
+  }
 }
 
 /**
@@ -1386,6 +1679,11 @@ function resumeAutoRotate() {
  */
 function bindEvents() {
   state.isMobile = checkMobile();
+
+  // 官方报道开关（桌面右下角按钮 / 移动端顶部按钮 / 面板内关闭）
+  document.getElementById('news-toggle')?.addEventListener('click', () => setNewsOpen(!state.newsOpen));
+  document.getElementById('mobile-news-toggle')?.addEventListener('click', () => setNewsOpen(!state.newsOpen));
+  document.getElementById('news-close')?.addEventListener('click', () => setNewsOpen(false));
 
   // 桌面端：快捷筛选
   document.querySelectorAll('.quick-filter-item').forEach(item => {
@@ -2013,11 +2311,11 @@ function filterAndDisplay() {
   if (desktopMagMin && mobileMagMin) desktopMagMin.value = mobileMagMin.value;
   if (desktopMagMax && mobileMagMax) desktopMagMax.value = mobileMagMax.value;
 
-  // 获取日期范围
+  // 获取日期范围（按本地时区解析，避免 UTC 偏移）
   const startDateInput = document.getElementById('start-date');
   const endDateInput = document.getElementById('end-date');
-  const startTime = startDateInput ? new Date(startDateInput.value).getTime() : 0;
-  const endTime = endDateInput ? new Date(endDateInput.value).getTime() + 24 * 60 * 60 * 1000 : Date.now();
+  const startTime = parseDateInput(startDateInput?.value) ?? 0;
+  const endTime = parseDateInput(endDateInput?.value, true) ?? Date.now();
 
   const filterByMag = (eq) => {
     const mag = eq.mag || 0;
@@ -2093,7 +2391,7 @@ function displayQuakeList() {
                   ${eq.place}
                 </div>
                 <div class="latest-quake-mag" style="color: ${magColor}">
-                  M${eq.mag.toFixed(1)}
+                  M${Number(eq.mag ?? 0).toFixed(1)}
                 </div>
               </div>
               <div class="latest-quake-bar">
@@ -2101,7 +2399,7 @@ function displayQuakeList() {
               </div>
               <div class="latest-quake-meta">
                 <span class="latest-quake-time ${isRecent ? 'recent' : ''}">${timeDisplay}</span>
-                <span>深度 ${eq.depth.toFixed(0)}km</span>
+                <span>深度 ${Number(eq.depth ?? 0).toFixed(0)}km</span>
               </div>
             </div>
             <div class="latest-quake-glow" style="background: radial-gradient(circle at center, ${magColor}15, transparent 70%);"></div>
@@ -2122,8 +2420,8 @@ function displayQuakeList() {
               // 3D：调整相机位置（PC端偏移），使震中点不被右侧列表面板遮挡
               flyToLocationWithOffset(eq.latitude, eq.longitude, 2.2, false);
             } else if (state.map2d) {
-              // 2D：飞行到震中位置（桌面端不需要偏移，因为弹窗在中间不影响）
-              state.map2d.flyTo([eq.latitude, eq.longitude], 8, { duration: 1.2 });
+              // 2D：飞行到震中位置，弹窗会自动锚定在点位旁边
+              focusMap2D(eq, false);
             }
           }
         });
@@ -2152,13 +2450,13 @@ function displayQuakeList() {
                data-id="${eq.id}"
                style="animation-delay: ${index * 0.05}s">
             <div class="mobile-quake-mag" style="background: ${magColor}20; color: ${magColor}; border: 1px solid ${magColor}40;">
-              ${eq.mag.toFixed(1)}
+              ${Number(eq.mag ?? 0).toFixed(1)}
             </div>
             <div class="mobile-quake-info">
               <div class="mobile-quake-place" title="${eq.place}">${eq.place}</div>
               <div class="mobile-quake-meta">
                 <span class="mobile-quake-time ${isRecent ? 'recent' : ''}">${timeDisplay}</span>
-                <span>深度 ${eq.depth.toFixed(0)}km</span>
+                <span>深度 ${Number(eq.depth ?? 0).toFixed(0)}km</span>
               </div>
             </div>
           </div>
@@ -2179,7 +2477,7 @@ function displayQuakeList() {
               flyToLocationWithOffset(eq.latitude, eq.longitude, 2.2, true);
             } else if (state.map2d) {
               // 2D：调整地图视角，使震中点不被底部弹窗遮挡
-              panMap2DToAvoidPopup(eq.latitude, eq.longitude);
+              focusMap2D(eq, true);
             }
             // 关闭底部面板
             const mobileBottomSheet = document.getElementById('mobile-bottom-sheet');
@@ -2253,13 +2551,15 @@ function showDetail(eq) {
   if (detailBody) {
     detailBody.innerHTML = `
       <div class="detail-mag-section">
-        <div class="detail-mag-value" style="color: ${magColor}">${eq.mag.toFixed(1)}</div>
-        <div class="detail-mag-type">${getMagLabel(eq.mag)}地震</div>
+        <div class="detail-mag-main">
+          <div class="detail-mag-value" style="color: ${magColor}">${Number(eq.mag ?? 0).toFixed(1)}</div>
+          <div class="detail-mag-type">${getMagLabel(eq.mag)}</div>
+        </div>
         <div class="detail-mag-desc">${getMagDesc(eq.mag)}</div>
       </div>
 
       <div class="detail-info-grid">
-        <div class="detail-info-item">
+        <div class="detail-info-item span-2">
           <div class="detail-info-icon">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>
@@ -2285,7 +2585,7 @@ function showDetail(eq) {
           </div>
           <div class="detail-info-content">
             <div class="detail-info-label">经纬度</div>
-            <div class="detail-info-value">${eq.latitude.toFixed(4)}, ${eq.longitude.toFixed(4)}</div>
+            <div class="detail-info-value">${Number(eq.latitude ?? 0).toFixed(4)}, ${Number(eq.longitude ?? 0).toFixed(4)}</div>
           </div>
         </div>
 
@@ -2297,11 +2597,11 @@ function showDetail(eq) {
           </div>
           <div class="detail-info-content">
             <div class="detail-info-label">震源深度</div>
-            <div class="detail-info-value">${eq.depth.toFixed(1)} 公里</div>
+            <div class="detail-info-value">${Number(eq.depth ?? 0).toFixed(1)} 公里</div>
           </div>
         </div>
 
-        <div class="detail-info-item">
+        <div class="detail-info-item span-2">
           <div class="detail-info-icon">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="10"/>
@@ -2318,7 +2618,11 @@ function showDetail(eq) {
 
     const detailPopup = document.getElementById('detail-popup');
     const overlay = document.getElementById('overlay');
-    if (detailPopup) detailPopup.classList.add('open');
+    if (detailPopup) {
+      // 先定位到震中点旁边，再显示，避免从屏幕中间跳过去
+      positionDetailPopup(eq);
+      detailPopup.classList.add('open');
+    }
     if (overlay) overlay.classList.add('show');
   }
 
@@ -2326,6 +2630,9 @@ function showDetail(eq) {
   if (state.globe && state.globe.controls) {
     state.globe.controls.autoRotate = false;
   }
+
+  state.isDetailOpen = true;
+  startDetailTracking(eq);
 }
 
 /**
@@ -2347,74 +2654,67 @@ function showMobileDetail(eq) {
   if (mobileDetailBody) {
     mobileDetailBody.innerHTML = `
       <div class="mobile-detail-mag">
-        <div class="mobile-detail-mag-value" style="color: ${magColor}">${eq.mag.toFixed(1)}</div>
-        <div class="mobile-detail-mag-type">${getMagLabel(eq.mag)}地震</div>
+        <div class="mobile-detail-mag-value" style="color: ${magColor}">${Number(eq.mag ?? 0).toFixed(1)}</div>
+        <div class="mobile-detail-mag-info">
+          <div class="mobile-detail-mag-label">${getMagLabel(eq.mag)}</div>
+          <div class="mobile-detail-mag-desc">${getMagDesc(eq.mag)}</div>
+        </div>
       </div>
 
-      <div class="mobile-detail-info-item">
-        <div class="mobile-detail-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>
-            <circle cx="12" cy="10" r="3"/>
-          </svg>
-        </div>
-        <div class="mobile-detail-content">
-          <div class="mobile-detail-label">震中位置</div>
-          <div class="mobile-detail-value">
-            ${isDomestic ? `<span style="color: #00d9a5;">${province}</span> ` : ''}
-            ${eq.place}
+      <div class="mobile-detail-grid">
+        <div class="mobile-detail-info-item span-2">
+          <div class="mobile-detail-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/>
+              <circle cx="12" cy="10" r="3"/>
+            </svg>
+          </div>
+          <div class="mobile-detail-content">
+            <div class="mobile-detail-label">震中位置</div>
+            <div class="mobile-detail-value">
+              ${isDomestic ? `<span style="color: #00d9a5;">${province}</span> ` : ''}
+              ${eq.place}
+            </div>
           </div>
         </div>
-      </div>
 
-      <div class="mobile-detail-info-item">
-        <div class="mobile-detail-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="10"/>
-            <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/>
-            <path d="M2 12h20"/>
-          </svg>
+        <div class="mobile-detail-info-item">
+          <div class="mobile-detail-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="10"/>
+              <path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/>
+              <path d="M2 12h20"/>
+            </svg>
+          </div>
+          <div class="mobile-detail-content">
+            <div class="mobile-detail-label">经纬度</div>
+            <div class="mobile-detail-value">${Number(eq.latitude ?? 0).toFixed(2)}°, ${Number(eq.longitude ?? 0).toFixed(2)}°</div>
+          </div>
         </div>
-        <div class="mobile-detail-content">
-          <div class="mobile-detail-label">经纬度</div>
-          <div class="mobile-detail-value">${eq.latitude.toFixed(4)}°, ${eq.longitude.toFixed(4)}°</div>
-        </div>
-      </div>
 
-      <div class="mobile-detail-info-item">
-        <div class="mobile-detail-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 2L12 22M12 22L18 16M12 22L6 16"/>
-          </svg>
+        <div class="mobile-detail-info-item">
+          <div class="mobile-detail-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M12 2L12 22M12 22L18 16M12 22L6 16"/>
+            </svg>
+          </div>
+          <div class="mobile-detail-content">
+            <div class="mobile-detail-label">震源深度</div>
+            <div class="mobile-detail-value">${Number(eq.depth ?? 0).toFixed(1)} 公里</div>
+          </div>
         </div>
-        <div class="mobile-detail-content">
-          <div class="mobile-detail-label">震源深度</div>
-          <div class="mobile-detail-value">${eq.depth.toFixed(1)} 公里</div>
-        </div>
-      </div>
 
-      <div class="mobile-detail-info-item">
-        <div class="mobile-detail-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="10"/>
-            <polyline points="12 6 12 12 16 14"/>
-          </svg>
-        </div>
-        <div class="mobile-detail-content">
-          <div class="mobile-detail-label">发震时刻</div>
-          <div class="mobile-detail-value">${timeStr}</div>
-        </div>
-      </div>
-
-      <div class="mobile-detail-info-item">
-        <div class="mobile-detail-icon">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/>
-          </svg>
-        </div>
-        <div class="mobile-detail-content">
-          <div class="mobile-detail-label">地震类型</div>
-          <div class="mobile-detail-value">${getMagDesc(eq.mag)}</div>
+        <div class="mobile-detail-info-item span-2">
+          <div class="mobile-detail-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="10"/>
+              <polyline points="12 6 12 12 16 14"/>
+            </svg>
+          </div>
+          <div class="mobile-detail-content">
+            <div class="mobile-detail-label">发震时刻</div>
+            <div class="mobile-detail-value">${timeStr}</div>
+          </div>
         </div>
       </div>
     `;
@@ -2443,10 +2743,16 @@ function isDomesticQuake(place) {
 
 function closeDetail() {
   state.selectedId = null;
+  state.selectedEq = null;
   state.isDetailOpen = false;
+  stopDetailTracking();
   const detailPopup = document.getElementById('detail-popup');
   const overlay = document.getElementById('overlay');
-  if (detailPopup) detailPopup.classList.remove('open');
+  if (detailPopup) {
+    detailPopup.classList.remove('open');
+    detailPopup.style.opacity = '';
+    detailPopup.style.pointerEvents = '';
+  }
   if (overlay) overlay.classList.remove('show');
   document.querySelectorAll('.latest-quake-item').forEach(item => {
     item.classList.remove('active');
@@ -2507,10 +2813,8 @@ function updateStats() {
  */
 function updateTimeRangeCounts() {
   const endDateInput = document.getElementById('end-date');
-  // 使用结束日期作为基准时间（通常是"今天"）
-  const baseTime = endDateInput && endDateInput.value 
-    ? new Date(endDateInput.value).getTime() + 24 * 60 * 60 * 1000 
-    : Date.now();
+  // 使用结束日期作为基准时间（通常是"今天"），按本地时区解析
+  const baseTime = parseDateInput(endDateInput?.value, true) ?? Date.now();
   const oneDay = 24 * 60 * 60 * 1000;
 
   // 获取当前震级筛选条件
@@ -2574,6 +2878,97 @@ function showLoading(show) {
   document.getElementById('loading-overlay').style.display = show ? 'flex' : 'none';
 }
 
+/**
+ * HTML 转义，避免外部抓取内容注入页面
+ */
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  }[ch]));
+}
+
+/**
+ * 加载国家级媒体官方报道（人民网 / 中国地震局）
+ * 接口不可用时静默隐藏面板，不影响主流程
+ */
+/**
+ * 展开 / 收起官方报道面板
+ */
+function setNewsOpen(open) {
+  if (open && !state.newsCount) return;
+
+  state.newsOpen = open;
+  const panel = document.getElementById('news-panel');
+  if (panel) panel.hidden = !open;
+
+  ['news-toggle', 'mobile-news-toggle'].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    btn.classList.toggle('active', open);
+    btn.setAttribute('aria-pressed', String(open));
+  });
+}
+
+/**
+ * 更新新闻按钮上的条数提示
+ */
+function updateNewsBadge(count) {
+  state.newsCount = count;
+
+  ['news-badge', 'mobile-news-badge'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.textContent = count > 99 ? '99+' : String(count);
+    el.hidden = count === 0;
+  });
+
+  ['news-toggle', 'mobile-news-toggle'].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (btn) btn.disabled = count === 0;
+  });
+
+  if (count === 0) setNewsOpen(false);
+}
+
+async function loadNews() {
+  const list = document.getElementById('news-list');
+  if (!list) return;
+
+  try {
+    const response = await fetch('/api/news', {
+      headers: { Accept: 'application/json' }
+    });
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+
+    const data = await response.json();
+    const items = Array.isArray(data.items) ? data.items : [];
+
+    if (items.length === 0) {
+      updateNewsBadge(0);
+      return;
+    }
+
+    list.innerHTML = items.map((item) => `
+      <a class="news-item" href="${escapeHtml(item.url)}" target="_blank" rel="noopener noreferrer">
+        <div class="news-item-title">${escapeHtml(item.title)}</div>
+        <div class="news-item-meta">
+          <span class="news-source-badge">${escapeHtml(item.source)}</span>
+          <span>${escapeHtml(formatTime(item.publishedAt))}</span>
+        </div>
+      </a>
+    `).join('');
+
+    updateNewsBadge(items.length);
+  } catch (error) {
+    console.warn('官方报道加载失败:', error.message);
+    updateNewsBadge(0);
+  }
+}
+
 function showError(message) {
   console.error(message);
   const errorDiv = document.createElement('div');
@@ -2596,37 +2991,37 @@ function showError(message) {
 }
 
 // 工具函数
+/**
+ * 震级分类（依据中国地震局公布的震级划分口径）
+ * 弱震 < 3.0 ≤ 有感地震 < 4.5 ≤ 中强震 < 6.0 ≤ 强震 < 7.0 ≤ 大地震 < 8.0 ≤ 巨大地震
+ */
+const MAGNITUDE_LEVELS = [
+  { min: 0,   label: '弱震',     color: '#00d9a5', desc: '震级小于 3.0 级，人们一般不易觉察' },
+  { min: 3.0, label: '有感地震', color: '#00a8e8', desc: '3.0–4.5 级，室内多数人能感觉到，一般不会造成破坏' },
+  { min: 4.5, label: '中强震',   color: '#ffcc00', desc: '4.5–6.0 级，可造成器皿倾倒、房屋轻微损坏' },
+  { min: 6.0, label: '强震',     color: '#ff9500', desc: '6.0–7.0 级，可造成地面裂缝、房屋破坏' },
+  { min: 7.0, label: '大地震',   color: '#ff6b35', desc: '7.0–8.0 级，可造成房屋倒塌、地面严重破坏' },
+  { min: 8.0, label: '巨大地震', color: '#ff2d55', desc: '8.0 级及以上，可造成毁灭性破坏' }
+];
+
+function getMagnitudeLevel(mag) {
+  const m = Number(mag) || 0;
+  for (let i = MAGNITUDE_LEVELS.length - 1; i >= 0; i--) {
+    if (m >= MAGNITUDE_LEVELS[i].min) return MAGNITUDE_LEVELS[i];
+  }
+  return MAGNITUDE_LEVELS[0];
+}
+
 function getMagColor(mag) {
-  const m = mag || 0;
-  if (m < 2.5) return '#00d9a5';
-  if (m < 3.5) return '#00a8e8';
-  if (m < 4.5) return '#5ac8fa';
-  if (m < 5.5) return '#ffcc00';
-  if (m < 6.5) return '#ff9500';
-  if (m < 7.0) return '#ff6b35';
-  return '#ff2d55';
+  return getMagnitudeLevel(mag).color;
 }
 
 function getMagLabel(mag) {
-  const m = mag || 0;
-  if (m < 2.5) return '微震';
-  if (m < 3.5) return '小震';
-  if (m < 4.5) return '轻震';
-  if (m < 5.5) return '中震';
-  if (m < 6.5) return '强震';
-  if (m < 7.0) return '大震';
-  return '巨震';
+  return getMagnitudeLevel(mag).label;
 }
 
 function getMagDesc(mag) {
-  const m = mag || 0;
-  if (m < 2.5) return '通常无感，仪器可记录';
-  if (m < 3.5) return '少数敏感者可能察觉';
-  if (m < 4.5) return '室内大多数人可感觉';
-  if (m < 5.5) return '普遍有感，物品摇晃';
-  if (m < 6.5) return '可能造成轻微破坏';
-  if (m < 7.0) return '可能造成严重破坏';
-  return '毁灭性破坏';
+  return getMagnitudeLevel(mag).desc;
 }
 
 /**
@@ -2634,12 +3029,11 @@ function getMagDesc(mag) {
  */
 function getMap2DMarkerSize(mag) {
   const m = mag || 0;
-  if (m < 2.5) return 6;
-  if (m < 3.5) return 8;
-  if (m < 4.5) return 10;
-  if (m < 5.5) return 12;
-  if (m < 6.5) return 14;
-  if (m < 7.0) return 16;
+  if (m < 3.0) return 6;
+  if (m < 4.5) return 8;
+  if (m < 6.0) return 10;
+  if (m < 7.0) return 12;
+  if (m < 8.0) return 14;
   return 18;
 }
 
@@ -2685,7 +3079,7 @@ function createMap2DMarkerHTML(eq, size, color, animDuration) {
  * 创建2D地图标记
  */
 function createMap2DMarker(eq) {
-  if (!eq.latitude || !eq.longitude) return null;
+  if (!isValidCoordinate(eq.latitude, eq.longitude)) return null;
 
   const mag = eq.mag || 0;
   const color = getMagColor(mag);
@@ -2724,7 +3118,7 @@ function createMap2DMarker(eq) {
     if (isMobile) {
       showMobileDetail(eq);
       // 移动端：调整地图视角，使震中点不被底部弹窗遮挡
-      panMap2DToAvoidPopup(eq.latitude, eq.longitude);
+      focusMap2D(eq, true);
     } else {
       showDetail(eq);
     }
@@ -2751,7 +3145,7 @@ function renderMap2DMarkers(quakes) {
   const sorted = [...quakes].sort((a, b) => (b.mag || 0) - (a.mag || 0));
 
   sorted.forEach(eq => {
-    if (!eq.latitude || !eq.longitude) return;
+    if (!isValidCoordinate(eq.latitude, eq.longitude)) return;
 
     const marker = createMap2DMarker(eq);
     if (marker) {

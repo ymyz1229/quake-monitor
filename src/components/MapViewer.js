@@ -4,30 +4,28 @@
  */
 
 /**
- * 获取震级信息
+ * 获取震级信息（依据中国地震局震级划分口径）
+ * 弱震 < 3.0 ≤ 有感地震 < 4.5 ≤ 中强震 < 6.0 ≤ 强震 < 7.0 ≤ 大地震 < 8.0 ≤ 巨大地震
  */
 function getMagnitudeInfo(mag) {
-  const magnitude = mag || 0;
-  
-  if (magnitude < 2.5) {
-    return { label: '微震', color: '#00d9a5', class: 'mag-micro' };
-  }
-  if (magnitude < 3.5) {
-    return { label: '小震', color: '#00a8e8', class: 'mag-minor' };
+  const magnitude = Number(mag) || 0;
+
+  if (magnitude < 3.0) {
+    return { label: '弱震', color: '#00d9a5', class: 'mag-micro' };
   }
   if (magnitude < 4.5) {
-    return { label: '轻震', color: '#5ac8fa', class: 'mag-light' };
+    return { label: '有感地震', color: '#00a8e8', class: 'mag-minor' };
   }
-  if (magnitude < 5.5) {
-    return { label: '中震', color: '#ffcc00', class: 'mag-moderate' };
-  }
-  if (magnitude < 6.5) {
-    return { label: '强震', color: '#ff9500', class: 'mag-strong' };
+  if (magnitude < 6.0) {
+    return { label: '中强震', color: '#ffcc00', class: 'mag-moderate' };
   }
   if (magnitude < 7.0) {
-    return { label: '大震', color: '#ff6b35', class: 'mag-major' };
+    return { label: '强震', color: '#ff9500', class: 'mag-strong' };
   }
-  return { label: '巨震', color: '#ff2d55', class: 'mag-great' };
+  if (magnitude < 8.0) {
+    return { label: '大地震', color: '#ff6b35', class: 'mag-major' };
+  }
+  return { label: '巨大地震', color: '#ff2d55', class: 'mag-great' };
 }
 
 /**
@@ -241,7 +239,7 @@ export class EarthquakeMap {
     const mag = eq.mag || 0;
     const time = eq.time;
     
-    if (!latitude || !longitude || isNaN(latitude) || isNaN(longitude)) {
+    if (!Number.isFinite(Number(latitude)) || !Number.isFinite(Number(longitude))) {
       return null;
     }
 
@@ -308,12 +306,12 @@ export class EarthquakeMap {
    * 获取标记大小
    */
   getMarkerSize(mag) {
-    const magnitude = mag || 0;
-    if (magnitude < 2.5) return 14;
-    if (magnitude < 3.5) return 18;
-    if (magnitude < 4.5) return 24;
-    if (magnitude < 5.5) return 32;
-    if (magnitude < 6.5) return 42;
+    const magnitude = Number(mag) || 0;
+    if (magnitude < 3.0) return 14;
+    if (magnitude < 4.5) return 18;
+    if (magnitude < 6.0) return 24;
+    if (magnitude < 7.0) return 32;
+    if (magnitude < 8.0) return 42;
     return 54;
   }
 

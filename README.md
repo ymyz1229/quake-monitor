@@ -53,6 +53,21 @@ python -m http.server 8080
 npx serve .
 ```
 
+### Mapbox Token 配置
+
+2D 地图使用 Mapbox GL JS，token 不写入仓库，通过运行时注入：
+
+- **部署到 Vercel**：在项目设置 `Settings → Environment Variables` 中添加
+  `MAPBOX_PUBLIC_TOKEN`（值为你的 Mapbox public token，即 `pk.` 开头的字符串），
+  前端会从 `/api/config` 自动读取。
+- **本地开发**：在项目根目录创建 `config.local.js`（已加入 `.gitignore`）：
+
+  ```js
+  window.MAPBOX_PUBLIC_TOKEN = 'pk.你的token';
+  ```
+
+未配置 token 时 3D 地球仍可正常使用，仅 2D 地图不可用。
+
 ## 📄 许可证
 
 MIT License

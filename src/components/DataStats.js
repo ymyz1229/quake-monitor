@@ -136,7 +136,7 @@ export function renderChartsContainer() {
             </div>
             <div class="divider"></div>
             <div class="overview-item">
-              <span class="overview-label">有感地震 (≥4.0)</span>
+              <span class="overview-label">有感地震 (≥3.0)</span>
               <div class="overview-bar">
                 <div class="overview-fill" style="width: 0%; background: #ff9500;"></div>
               </div>
@@ -394,7 +394,7 @@ function updateOverview(earthquakes) {
   const shallow = earthquakes.filter(e => e.depth < 70).length;
   const intermediate = earthquakes.filter(e => e.depth >= 70 && e.depth < 300).length;
   const deep = earthquakes.filter(e => e.depth >= 300).length;
-  const felt = earthquakes.filter(e => e.mag >= 4).length;
+  const felt = earthquakes.filter(e => e.mag >= 3).length;
 
   // 更新百分比和进度条
   const shallowEl = document.getElementById('overview-shallow');

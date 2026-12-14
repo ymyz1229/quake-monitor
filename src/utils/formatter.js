@@ -107,64 +107,59 @@ export function formatCoordinates(lat, lng) {
 }
 
 /**
- * 获取震级分类
+ * 获取震级分类（依据中国地震局震级划分口径）
+ * 弱震 < 3.0 ≤ 有感地震 < 4.5 ≤ 中强震 < 6.0 ≤ 强震 < 7.0 ≤ 大地震 < 8.0 ≤ 巨大地震
  * @param {number} magnitude - 震级
  * @returns {Object} 分类信息
  */
 export function getMagnitudeClass(magnitude) {
-  if (magnitude < 2.0) {
-    return { 
-      label: '微震', 
-      class: 'mag-micro', 
+  const m = Number(magnitude) || 0;
+
+  if (m < 3.0) {
+    return {
+      label: '弱震',
+      class: 'mag-micro',
       color: '#00d9a5',
-      description: '通常无感，仪器可记录'
+      description: '震级小于 3.0 级，人们一般不易觉察'
     };
   }
-  if (magnitude < 3.0) {
-    return { 
-      label: '小震', 
-      class: 'mag-minor', 
+  if (m < 4.5) {
+    return {
+      label: '有感地震',
+      class: 'mag-minor',
       color: '#00a8e8',
-      description: '少数敏感者可能察觉'
+      description: '3.0–4.5 级，室内多数人能感觉到，一般不会造成破坏'
     };
   }
-  if (magnitude < 4.0) {
-    return { 
-      label: '轻震', 
-      class: 'mag-light', 
-      color: '#5ac8fa',
-      description: '室内大多数人可感觉'
-    };
-  }
-  if (magnitude < 5.0) {
-    return { 
-      label: '中震', 
-      class: 'mag-moderate', 
+  if (m < 6.0) {
+    return {
+      label: '中强震',
+      class: 'mag-moderate',
       color: '#ffcc00',
-      description: '普遍有感，物品摇晃'
+      description: '4.5–6.0 级，可造成器皿倾倒、房屋轻微损坏'
     };
   }
-  if (magnitude < 6.0) {
-    return { 
-      label: '强震', 
-      class: 'mag-strong', 
+  if (m < 7.0) {
+    return {
+      label: '强震',
+      class: 'mag-strong',
       color: '#ff9500',
-      description: '可能造成轻微破坏'
+      description: '6.0–7.0 级，可造成地面裂缝、房屋破坏'
     };
   }
-  if (magnitude < 7.0) {
-    return { 
-      label: '大震', 
-      class: 'mag-major', 
+  if (m < 8.0) {
+    return {
+      label: '大地震',
+      class: 'mag-major',
       color: '#ff6b35',
-      description: '可能造成严重破坏'
+      description: '7.0–8.0 级，可造成房屋倒塌、地面严重破坏'
     };
   }
-  return { 
-    label: '巨震', 
-    class: 'mag-great', 
+  return {
+    label: '巨大地震',
+    class: 'mag-great',
     color: '#ff2d55',
-    description: '毁灭性破坏'
+    description: '8.0 级及以上，可造成毁灭性破坏'
   };
 }
 

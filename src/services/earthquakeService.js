@@ -201,18 +201,18 @@ export function extractProvince(place) {
 }
 
 /**
- * 根据震级获取颜色
+ * 根据震级获取颜色（依据中国地震局震级划分口径）
+ * 弱震 < 3.0 ≤ 有感地震 < 4.5 ≤ 中强震 < 6.0 ≤ 强震 < 7.0 ≤ 大地震 < 8.0 ≤ 巨大地震
  * @param {number} mag - 震级
  * @returns {string}
  */
 export function getMagColor(mag) {
-  const m = mag || 0;
-  if (m < 2.5) return '#00d9a5';
-  if (m < 3.5) return '#00a8e8';
-  if (m < 4.5) return '#5ac8fa';
-  if (m < 5.5) return '#ffcc00';
-  if (m < 6.5) return '#ff9500';
-  if (m < 7.0) return '#ff6b35';
+  const m = Number(mag) || 0;
+  if (m < 3.0) return '#00d9a5';
+  if (m < 4.5) return '#00a8e8';
+  if (m < 6.0) return '#ffcc00';
+  if (m < 7.0) return '#ff9500';
+  if (m < 8.0) return '#ff6b35';
   return '#ff2d55';
 }
 
@@ -222,14 +222,13 @@ export function getMagColor(mag) {
  * @returns {string}
  */
 export function getMagLabel(mag) {
-  const m = mag || 0;
-  if (m < 2.5) return '微震';
-  if (m < 3.5) return '小震';
-  if (m < 4.5) return '轻震';
-  if (m < 5.5) return '中震';
-  if (m < 6.5) return '强震';
-  if (m < 7.0) return '大震';
-  return '巨震';
+  const m = Number(mag) || 0;
+  if (m < 3.0) return '弱震';
+  if (m < 4.5) return '有感地震';
+  if (m < 6.0) return '中强震';
+  if (m < 7.0) return '强震';
+  if (m < 8.0) return '大地震';
+  return '巨大地震';
 }
 
 /**
@@ -238,14 +237,13 @@ export function getMagLabel(mag) {
  * @returns {string}
  */
 export function getMagDesc(mag) {
-  const m = mag || 0;
-  if (m < 2.5) return '通常无感，仪器可记录';
-  if (m < 3.5) return '少数敏感者可能察觉';
-  if (m < 4.5) return '室内大多数人可感觉';
-  if (m < 5.5) return '普遍有感，物品摇晃';
-  if (m < 6.5) return '可能造成轻微破坏';
-  if (m < 7.0) return '可能造成严重破坏';
-  return '毁灭性破坏';
+  const m = Number(mag) || 0;
+  if (m < 3.0) return '震级小于 3.0 级，人们一般不易觉察';
+  if (m < 4.5) return '3.0–4.5 级，室内多数人能感觉到，一般不会造成破坏';
+  if (m < 6.0) return '4.5–6.0 级，可造成器皿倾倒、房屋轻微损坏';
+  if (m < 7.0) return '6.0–7.0 级，可造成地面裂缝、房屋破坏';
+  if (m < 8.0) return '7.0–8.0 级，可造成房屋倒塌、地面严重破坏';
+  return '8.0 级及以上，可造成毁灭性破坏';
 }
 
 /**
