@@ -197,11 +197,17 @@ function dedupeAndSort(items) {
 
 async function collectNews() {
   const now = Date.now();
+  const diagnostics = [];
 
   const peopleTasks = PEOPLE_CHANNELS.map((page) =>
     fetchText(page)
-      .then((html) => parsePeopleChannel(html, now))
+      .then((html) => {
+        const parsed = parsePeopleChannel(html, now);
+        diagnostics.push(`${page}: html=${html.length}, parsed=${parsed.length}`);
+        return parsed;
+      })
       .catch((e) => {
+        diagnostics.push(`${page}: ERROR ${e.message}`);
         console.warn('[news] 人民网频道页失败:', page, e.message);
         return [];
       })
@@ -209,8 +215,13 @@ async function collectNews() {
 
   const ceaTasks = CEA_PAGES.map((page) =>
     fetchText(page)
-      .then((html) => parseCeaPage(html, now))
+      .then((html) => {
+        const parsed = parseCeaPage(html, now);
+        diagnostics.push(`${page}: html=${html.length}, parsed=${parsed.length}`);
+        return parsed;
+      })
       .catch((e) => {
+        diagnostics.push(`${page}: ERROR ${e.message}`);
         console.warn('[news] 中国地震局页面失败:', page, e.message);
         return [];
       })
@@ -224,14 +235,22 @@ async function collectNews() {
     const rssGroups = await Promise.all(
       PEOPLE_RSS.map((feed) =>
         fetchText(feed)
-          .then((xml) => parsePeopleRss(xml, now))
-          .catch(() => [])
+          .then((xml) => {
+            const parsed = parsePeopleRss(xml, now);
+            diagnostics.push(`RSS ${feed}: xml=${xml.length}, parsed=${parsed.length}`);
+            return parsed;
+          })
+          .catch((e) => {
+            diagnostics.push(`RSS ${feed}: ERROR ${e.message}`);
+            return [];
+          })
       )
     );
     items = items.concat(rssGroups.flat());
   }
 
-  return dedupeAndSort(items);
+  console.log('[news] diagnostics:', diagnostics.join(' | '));
+  return { items: dedupeAndSort(items), diagnostics };
 }
 
 module.exports = async function handler(req, res) {
@@ -250,12 +269,13 @@ module.exports = async function handler(req, res) {
   }
 
   try {
-    const items = await collectNews();
+    const { items, diagnostics } = await collectNews();
+    const debug = req.query && req.query.debug === '1';
 
     // 抓取全部失败时保留旧缓存，避免面板忽然空白
     if (items.length === 0 && cache.items && cache.items.length > 0) {
       res.setHeader('Cache-Control', 's-maxage=120');
-      return res.status(200).json({ updatedAt: cache.at, cached: true, stale: true, items: cache.items });
+      return res.status(200).json({ updatedAt: cache.at, cached: true, stale: true, items: cache.items, ...(debug ? { diagnostics } : {}) });
     }
 
     // 空结果不写入缓存，避免一次抓取失败导致 10 分钟内都无新闻
@@ -265,7 +285,7 @@ module.exports = async function handler(req, res) {
     } else {
       res.setHeader('Cache-Control', 'no-store');
     }
-    return res.status(200).json({ updatedAt: now, cached: false, items });
+    return res.status(200).json({ updatedAt: now, cached: false, items, ...(debug ? { diagnostics } : {}) });
   } catch (error) {
     console.error('[news] 聚合失败:', error.message);
     res.setHeader('Cache-Control', 's-maxage=60');
