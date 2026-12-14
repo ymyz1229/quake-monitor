@@ -81,8 +81,10 @@ async function fetchText(url, timeout = 12000) {
     const res = await fetch(url, {
       signal: controller.signal,
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36',
-        'Accept': 'text/html,application/xml,application/xhtml+xml,*/*'
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xml,application/xhtml+xml,*/*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+        'Referer': url.includes('cea.gov.cn') ? 'https://www.cea.gov.cn/' : 'https://www.people.com.cn/'
       }
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
