@@ -576,6 +576,15 @@ function loadMapboxScript() {
   if (window.mapboxgl) return Promise.resolve();
   if (window.__mapboxPromise) return window.__mapboxPromise;
 
+  // CSS 也改为按需加载，避免首屏多一个外部阻塞样式表
+  if (!document.getElementById('mapbox-css')) {
+    const link = document.createElement('link');
+    link.id = 'mapbox-css';
+    link.rel = 'stylesheet';
+    link.href = 'https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.css';
+    document.head.appendChild(link);
+  }
+
   window.__mapboxPromise = new Promise((resolve, reject) => {
     const script = document.createElement('script');
     script.src = 'https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.js';
@@ -2949,8 +2958,6 @@ function escapeHtml(value) {
  * 展开 / 收起官方报道面板
  */
 function setNewsOpen(open) {
-  if (open && !state.newsCount) return;
-
   state.newsOpen = open;
   const panel = document.getElementById('news-panel');
   if (panel) panel.hidden = !open;
@@ -2961,6 +2968,7 @@ function setNewsOpen(open) {
     btn.classList.toggle('active', open);
     btn.setAttribute('aria-pressed', String(open));
   });
+  if (open) loadNews(); // 打开时按需加载一次，避免首屏就请求
 }
 
 /**
@@ -2976,12 +2984,11 @@ function updateNewsBadge(count) {
     el.hidden = count === 0;
   });
 
+  // 按钮始终可点：即使暂无报道，也能打开面板看到空状态提示
   ['news-toggle', 'mobile-news-toggle'].forEach((id) => {
     const btn = document.getElementById(id);
-    if (btn) btn.disabled = count === 0;
+    if (btn) btn.disabled = false;
   });
-
-  if (count === 0) setNewsOpen(false);
 }
 
 async function loadNews() {
@@ -2998,6 +3005,7 @@ async function loadNews() {
     const items = Array.isArray(data.items) ? data.items : [];
 
     if (items.length === 0) {
+      list.innerHTML = '<div class="news-empty">暂无相关灾情报道<br><span>将自动持续更新</span></div>';
       updateNewsBadge(0);
       return;
     }
@@ -3015,6 +3023,7 @@ async function loadNews() {
     updateNewsBadge(items.length);
   } catch (error) {
     console.warn('官方报道加载失败:', error.message);
+    list.innerHTML = '<div class="news-empty">报道暂时不可用<br><span>请稍后重试</span></div>';
     updateNewsBadge(0);
   }
 }

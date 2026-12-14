@@ -10,9 +10,10 @@ const SOURCE_PEOPLE = '人民网';
 const SOURCE_CEA = '中国地震局';
 
 const PEOPLE_CHANNELS = [
+  'https://society.people.com.cn/',
+  'https://world.people.com.cn/',
   'http://society.people.com.cn/',
-  'http://world.people.com.cn/',
-  'http://politics.people.com.cn/'
+  'http://world.people.com.cn/'
 ];
 
 // 官方 RSS 已停止更新（最新条目停留在 2025-06），仅作为频道页抓取失败时的兜底
@@ -21,7 +22,10 @@ const PEOPLE_RSS = [
   'http://www.people.com.cn/rss/world.xml'
 ];
 
-const CEA_PAGE = 'https://www.cea.gov.cn/cea/xwzx/index.html';
+const CEA_PAGES = [
+  'https://www.cea.gov.cn/cea/xwzx/index.html',
+  'https://www.cea.gov.cn/cea/xwzx/fzjzyw/index.html'
+];
 
 // 只保留与具体灾情/震情事件相关的报道
 const DISASTER_SIGNALS = [
@@ -70,7 +74,7 @@ function isDisasterNews(title) {
   return DISASTER_SIGNALS.some((re) => re.test(title));
 }
 
-async function fetchText(url, timeout = 8000) {
+async function fetchText(url, timeout = 12000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   try {
@@ -203,14 +207,16 @@ async function collectNews() {
       })
   );
 
-  const ceaTask = fetchText(CEA_PAGE)
-    .then((html) => parseCeaPage(html, now))
-    .catch((e) => {
-      console.warn('[news] 中国地震局页面失败:', e.message);
-      return [];
-    });
+  const ceaTasks = CEA_PAGES.map((page) =>
+    fetchText(page)
+      .then((html) => parseCeaPage(html, now))
+      .catch((e) => {
+        console.warn('[news] 中国地震局页面失败:', page, e.message);
+        return [];
+      })
+  );
 
-  const groups = await Promise.all([...peopleTasks, ceaTask]);
+  const groups = await Promise.all([...peopleTasks, ...ceaTasks]);
   let items = groups.flat();
 
   // 频道页全部失败时，用官方 RSS 兜底（RSS 已停更，只保留 7 天内条目）
@@ -252,8 +258,13 @@ module.exports = async function handler(req, res) {
       return res.status(200).json({ updatedAt: cache.at, cached: true, stale: true, items: cache.items });
     }
 
-    cache = { at: now, items };
-    res.setHeader('Cache-Control', 's-maxage=600, stale-while-revalidate=300');
+    // 空结果不写入缓存，避免一次抓取失败导致 10 分钟内都无新闻
+    if (items.length > 0) {
+      cache = { at: now, items };
+      res.setHeader('Cache-Control', 's-maxage=600, stale-while-revalidate=300');
+    } else {
+      res.setHeader('Cache-Control', 'no-store');
+    }
     return res.status(200).json({ updatedAt: now, cached: false, items });
   } catch (error) {
     console.error('[news] 聚合失败:', error.message);

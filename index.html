@@ -8,19 +8,14 @@
   
   <title>震讯通 - 地震实时监测</title>
   
-  <!-- Three.js for 3D Globe -->
-  <script defer src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
-  <script defer src="https://unpkg.com/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+  <!-- 关键依赖本地化：避免无缓存/无痕模式下 CDN 解析与下载拖慢首屏 -->
+  <script defer src="./vendor/three.min.js"></script>
+  <script defer src="./vendor/OrbitControls.js"></script>
 
-  <!-- Three-Globe for enhanced visualization -->
-  <script defer src="https://unpkg.com/three-globe@2.24.13/dist/three-globe.min.js"></script>
+  <!-- TopoJSON：用于把 Natural Earth 陆地数据转成海岸线（首屏后异步用到） -->
+  <script defer src="./vendor/topojson-client.min.js"></script>
 
-  <!-- TopoJSON：用于把 Natural Earth 陆地数据转成海岸线 -->
-  <script defer src="https://unpkg.com/topojson-client@3/dist/topojson-client.min.js"></script>
-
-  <!-- Mapbox GL JS for 2D Map -->
-  <link href="https://api.mapbox.com/mapbox-gl-js/v3.0.1/mapbox-gl.css" rel="stylesheet">
-  <!-- Mapbox GL JS 改为首次切换到 2D 时按需加载，避免拖慢 3D 首屏 -->
+  <!-- Mapbox GL JS 及其 CSS 均改为首次切换到 2D 时按需加载，避免拖慢 3D 首屏 -->
 
   <!-- 自定义样式 -->
   <link rel="stylesheet" href="./src/styles/variables.css">
@@ -835,6 +830,24 @@
       display: flex;
       flex-direction: column;
       gap: 2px;
+    }
+
+    .news-empty {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      text-align: center;
+      color: rgba(255,255,255,0.5);
+      font-size: 13px;
+      line-height: 1.6;
+    }
+
+    .news-empty span {
+      font-size: 11px;
+      color: rgba(255,255,255,0.3);
     }
 
     .news-item {
