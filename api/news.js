@@ -1,13 +1,21 @@
 /**
- * 官方地震相关报道聚合
+ * 官方地震相关报道聚合（仅显示 24 小时内的灾情报道）
  * 数据来源仅限国家级媒体/机构：
- *   - 人民网（人民日报社）：社会 / 国际 / 时政 频道页（官方 RSS 已停更，仅作兜底）
- *   - 中国地震局：新闻资讯列表
+ *   - 中国新闻网（国务院侨办主管）：社会 / 滚动 RSS（标准 RSS，带精确发布时间，海外节点可访问）
+ *   - 人民网（人民日报社）：社会 / 国际 RSS（补充）
+ *   - 中国地震局：新闻资讯列表（部分海外节点 403，尽力而为）
  * 服务端抓取 + 关键词过滤 + 10 分钟缓存，失败时返回空列表，不影响主流程
  */
 
+const SOURCE_CNS = '中国新闻网';
 const SOURCE_PEOPLE = '人民网';
 const SOURCE_CEA = '中国地震局';
+
+// 中新网国家级 RSS：社会 + 滚动，24 小时内实时更新，Vercel 海外节点可访问
+const CNS_RSS = [
+  'https://www.chinanews.com.cn/rss/society.xml',
+  'https://www.chinanews.com.cn/rss/scroll-news.xml'
+];
 
 const PEOPLE_CHANNELS = [
   'https://society.people.com.cn/',
@@ -48,8 +56,9 @@ const EXCLUDE_PATTERNS = [
 
 const CACHE_TTL = 10 * 60 * 1000;
 const MAX_ITEMS = 10;
-const CHANNEL_MAX_AGE = 14 * 24 * 60 * 60 * 1000;
-const RSS_MAX_AGE = 7 * 24 * 60 * 60 * 1000;
+const DAY_24 = 24 * 60 * 60 * 1000;   // 只显示 24 小时内的报道
+const CHANNEL_MAX_AGE = DAY_24;
+const RSS_MAX_AGE = DAY_24;
 
 let cache = { at: 0, items: null };
 
@@ -129,24 +138,31 @@ function parsePeopleChannel(html, now) {
   return items;
 }
 
-/** 解析人民网 RSS（兜底，带 7 天时效过滤） */
-function parsePeopleRss(xml, now) {
+/** 解析标准 RSS（中新网 / 人民网），带 24 小时时效过滤 */
+function parseRss(xml, now, source) {
   const items = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
 
   for (const block of blocks) {
     const title = pickTag(block, 'title');
-    const link = pickTag(block, 'link');
+    let link = pickTag(block, 'link');
     const pubDate = pickTag(block, 'pubDate');
 
     if (!title || !link || !isDisasterNews(title)) continue;
 
     const publishedAt = Date.parse(pubDate) || 0;
-    if (!publishedAt || now - publishedAt > RSS_MAX_AGE) continue;
+    if (!publishedAt || now - publishedAt > RSS_MAX_AGE || publishedAt - now > 60 * 60 * 1000) continue;
 
-    items.push({ title, url: link, source: SOURCE_PEOPLE, publishedAt });
+    // 中新网 link 可能带查询参数，清掉末尾空白
+    link = link.trim();
+    items.push({ title, url: link, source, publishedAt });
   }
   return items;
+}
+
+/** 兼容旧调用：人民网 RSS */
+function parsePeopleRss(xml, now) {
+  return parseRss(xml, now, SOURCE_PEOPLE);
 }
 
 /** 解析中国地震局新闻列表 */
@@ -229,27 +245,36 @@ async function collectNews() {
       })
   );
 
-  const groups = await Promise.all([...peopleTasks, ...ceaTasks]);
-  let items = groups.flat();
+  // 主源：中新网 RSS（国家级媒体，海外节点可访问，24 小时内实时更新）
+  const cnsTasks = CNS_RSS.map((feed) =>
+    fetchText(feed)
+      .then((xml) => {
+        const parsed = parseRss(xml, now, SOURCE_CNS);
+        diagnostics.push(`CNS ${feed}: xml=${xml.length}, parsed=${parsed.length}`);
+        return parsed;
+      })
+      .catch((e) => {
+        diagnostics.push(`CNS ${feed}: ERROR ${e.message}`);
+        return [];
+      })
+  );
 
-  // 频道页全部失败时，用官方 RSS 兜底（RSS 已停更，只保留 7 天内条目）
-  if (items.filter((i) => i.source === SOURCE_PEOPLE).length === 0) {
-    const rssGroups = await Promise.all(
-      PEOPLE_RSS.map((feed) =>
-        fetchText(feed)
-          .then((xml) => {
-            const parsed = parsePeopleRss(xml, now);
-            diagnostics.push(`RSS ${feed}: xml=${xml.length}, parsed=${parsed.length}`);
-            return parsed;
-          })
-          .catch((e) => {
-            diagnostics.push(`RSS ${feed}: ERROR ${e.message}`);
-            return [];
-          })
-      )
-    );
-    items = items.concat(rssGroups.flat());
-  }
+  // 人民网 RSS 补充
+  const peopleRssTasks = PEOPLE_RSS.map((feed) =>
+    fetchText(feed)
+      .then((xml) => {
+        const parsed = parseRss(xml, now, SOURCE_PEOPLE);
+        diagnostics.push(`RSS ${feed}: xml=${xml.length}, parsed=${parsed.length}`);
+        return parsed;
+      })
+      .catch((e) => {
+        diagnostics.push(`RSS ${feed}: ERROR ${e.message}`);
+        return [];
+      })
+  );
+
+  const groups = await Promise.all([...cnsTasks, ...peopleRssTasks, ...peopleTasks, ...ceaTasks]);
+  const items = groups.flat();
 
   console.log('[news] diagnostics:', diagnostics.join(' | '));
   return { items: dedupeAndSort(items), diagnostics };
