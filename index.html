@@ -1083,6 +1083,61 @@
       font-size: 14px;
       color: rgba(255,255,255,0.5);
     }
+
+    /* 地震列表骨架屏：数据加载期间占位，地球照常展示 */
+    .skeleton-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 14px;
+      margin-bottom: 8px;
+      background: rgba(255,255,255,0.025);
+      border: 1px solid rgba(255,255,255,0.05);
+      border-radius: 14px;
+    }
+
+    .skeleton-block {
+      background: linear-gradient(90deg,
+        rgba(255,255,255,0.04) 0%,
+        rgba(255,255,255,0.11) 50%,
+        rgba(255,255,255,0.04) 100%);
+      background-size: 200% 100%;
+      animation: skeleton-shimmer 1.4s ease-in-out infinite;
+    }
+
+    @keyframes skeleton-shimmer {
+      0% { background-position: 200% 0; }
+      100% { background-position: -200% 0; }
+    }
+
+    .skeleton-rank {
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+
+    .skeleton-mag {
+      width: 48px;
+      height: 48px;
+      border-radius: 12px;
+      flex-shrink: 0;
+    }
+
+    .skeleton-lines {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .skeleton-line {
+      height: 10px;
+      border-radius: 5px;
+    }
+
+    .skeleton-line.long { width: 72%; }
+    .skeleton-line.short { width: 45%; }
     
     /* 详情浮动弹窗 - 跟随震中点定位 */
     .detail-popup {

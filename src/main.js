@@ -368,7 +368,9 @@ async function initGlobe() {
   
   // 相机
   const camera = new THREE.PerspectiveCamera(45, width / height, 0.1, 1000);
-  camera.position.set(0, 1.5, 3.2);
+  // 首屏默认展示中国区域，保持静止；5秒无操作后再开始缓慢旋转
+  camera.position.copy(latLngToVector3(35, 105, 2.5));
+  camera.lookAt(0, 0, 0);
   
   // 渲染器
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -395,7 +397,7 @@ async function initGlobe() {
       minDistance: 1.3,
       maxDistance: 5,
       enablePan: false,
-      autoRotate: true,
+      autoRotate: false,
       autoRotateSpeed: 0.5,
       update: () => {},
       addEventListener: () => {}
@@ -406,13 +408,14 @@ async function initGlobe() {
   controls.minDistance = 1.3;
   controls.maxDistance = 5;
   controls.enablePan = false;
-  controls.autoRotate = true;
+  // 首屏保持静止，默认展示中国区域；5秒无操作后才开始缓慢旋转
+  controls.autoRotate = false;
   controls.autoRotateSpeed = 0.5;
 
-  // 自动旋转控制：拖动后停止，5秒后恢复（但详情弹窗打开时不恢复）
-  // 监听控制器变化（拖动时）
+  // 自动旋转控制：任何操作都会停止旋转，并重新计时 5 秒后恢复
+  // （详情弹窗打开时不恢复）
   controls.addEventListener('start', () => {
-    // 开始拖动时停止自动旋转
+    // 开始操作时停止自动旋转
     controls.autoRotate = false;
     // 清除之前的计时器
     if (state.autoRotateTimeout) {
@@ -422,16 +425,12 @@ async function initGlobe() {
   });
 
   controls.addEventListener('end', () => {
-    // 停止拖动后，5秒后恢复自动旋转（但详情弹窗打开时不恢复）
-    if (!state.isDetailOpen) {
-      state.autoRotateTimeout = setTimeout(() => {
-        if (!state.isDetailOpen && state.globe && state.globe.controls) {
-          state.globe.controls.autoRotate = true;
-        }
-        state.autoRotateTimeout = null;
-      }, 5000);
-    }
+    // 操作结束后，5秒无操作则恢复自动旋转
+    scheduleAutoRotate(5000);
   });
+
+  // 首屏定时器：地球初始化后，5秒无操作则开始旋转
+  scheduleAutoRotate(5000);
 
   // 地球组
   const earthGroup = new THREE.Group();
@@ -1065,14 +1064,13 @@ function checkChinaFocus() {
   const camera = state.globe.camera;
   const distance = camera.position.length();
   
-  // 获取相机朝向
-  const cameraDirection = new THREE.Vector3();
-  camera.getWorldDirection(cameraDirection);
-  
+  // 相机所在的球面方向（从地心指向相机），与「聚焦区域」比较
+  const cameraDirection = camera.position.clone().normalize();
+
   // 中国中心点
   const chinaCenter = latLngToVector3(35, 105, 1);
   const angle = cameraDirection.angleTo(chinaCenter.clone().normalize());
-  
+
   const isFocusedOnChina = distance < 2.8 && angle < 0.6;
   
   if (state.globe.chinaBordersGroup.visible !== isFocusedOnChina) {
@@ -1325,6 +1323,9 @@ function flyToLocation(lat, lng, zoom = 2.5) {
 
     if (progress < 1) {
       requestAnimationFrame(animate);
+    } else {
+      // 飞行结束后，重新按「5秒无操作再旋转」计时
+      scheduleAutoRotate(5000);
     }
   }
   animate();
@@ -1666,9 +1667,31 @@ function stopDetailTracking() {
 }
 
 /**
- * 恢复地球自动旋转
+ * 延迟恢复地球自动旋转
+ * @param {number} delay 无操作多久后恢复旋转（毫秒）
+ * 详情弹窗打开时不恢复；重复调用会重置计时，保证「最后一次操作后 delay 毫秒」才旋转
+ */
+function scheduleAutoRotate(delay = 5000) {
+  if (state.autoRotateTimeout) {
+    clearTimeout(state.autoRotateTimeout);
+    state.autoRotateTimeout = null;
+  }
+  state.autoRotateTimeout = setTimeout(() => {
+    state.autoRotateTimeout = null;
+    if (!state.isDetailOpen && state.globe && state.globe.controls) {
+      state.globe.controls.autoRotate = true;
+    }
+  }, delay);
+}
+
+/**
+ * 立即恢复地球自动旋转（例如关闭详情弹窗时）
  */
 function resumeAutoRotate() {
+  if (state.autoRotateTimeout) {
+    clearTimeout(state.autoRotateTimeout);
+    state.autoRotateTimeout = null;
+  }
   if (state.globe && state.globe.controls) {
     state.globe.controls.autoRotate = true;
   }
@@ -2052,10 +2075,39 @@ function closeMobileDetail() {
 }
 
 /**
+ * 显示地震列表骨架屏（数据加载期间，地球保持可见）
+ */
+function showQuakeSkeleton() {
+  const desktopItem = `
+    <div class="skeleton-item">
+      <div class="skeleton-block skeleton-rank"></div>
+      <div class="skeleton-lines">
+        <div class="skeleton-block skeleton-line long"></div>
+        <div class="skeleton-block skeleton-line short"></div>
+      </div>
+    </div>`;
+  const mobileItem = `
+    <div class="skeleton-item">
+      <div class="skeleton-block skeleton-mag"></div>
+      <div class="skeleton-lines">
+        <div class="skeleton-block skeleton-line long"></div>
+        <div class="skeleton-block skeleton-line short"></div>
+      </div>
+    </div>`;
+
+  const panel = document.getElementById('latest-quakes-panel');
+  if (panel) panel.innerHTML = desktopItem.repeat(8);
+
+  const mobileList = document.getElementById('mobile-quakes-list');
+  if (mobileList) mobileList.innerHTML = mobileItem.repeat(8);
+}
+
+/**
  * 加载地震数据
+ * 不再使用全屏遮罩：地球先展示，列表用骨架屏占位
  */
 async function loadEarthquakeData() {
-  showLoading(true);
+  showQuakeSkeleton();
 
   try {
     const data = await fetchWolfxData();
@@ -2081,8 +2133,6 @@ async function loadEarthquakeData() {
     filterAndDisplay();
     updateStats();
     showError(`API错误: ${error.message}（使用离线数据）`);
-  } finally {
-    showLoading(false);
   }
 }
 
