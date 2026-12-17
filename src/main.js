@@ -512,7 +512,9 @@ function renderFaults3D() {
 
 function renderFaults2D() {
   const map = state.map2d;
-  if (!map || !map.isStyleLoaded()) return;
+  // state.map2d 仅在 'load' 之后赋值；不要用 isStyleLoaded()：
+  // 任一 GeoJSON source 仍在加载时它都会返回 false，会导致后续图层被跳过
+  if (!map) return;
   const data = {
     type: 'FeatureCollection',
     features: state.faults.map(f => ({
@@ -704,8 +706,10 @@ function renderIntensityLayers() {
   }
 
   // 2D：按 INT 分级填充 + 描边
+  // 注意：不能用 map.isStyleLoaded() 做门禁——renderFaults2D() 刚添加 cn-faults source 后
+  // 该 source 尚未加载完成，isStyleLoaded() 会返回 false，从而把烈度图层整段跳过
   const map = state.map2d;
-  if (map && map.isStyleLoaded()) {
+  if (map) {
     if (map.getSource('cenc-intensity')) map.getSource('cenc-intensity').setData(data.geojson);
     else map.addSource('cenc-intensity', { type: 'geojson', data: data.geojson });
     const colorExpr = [
