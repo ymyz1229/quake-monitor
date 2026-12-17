@@ -26,7 +26,17 @@ const state = {
   autoRotateTimeout: null,  // 自动旋转恢复计时器
   mapMode: '3d',  // 当前地图模式: '3d' | '2d'
   map2d: null,    // Mapbox GL JS 2D地图实例
-  viewPosition2d: { lat: 35, lng: 105, zoom: 4 }  // 2D地图的独立视角状态
+  viewPosition2d: { lat: 35, lng: 105, zoom: 4 },  // 2D地图的独立视角状态
+  availableDates: new Set(),   // 当前地震目录中实际有数据的本地日期（YYYY-MM-DD）
+  availableDateRange: null,    // { min, max } 有数据日期范围
+  activePeriod: 'week',        // 当前快捷筛选周期，便于数据刷新后重新对齐
+  faults: [],                  // 活动断裂带要素
+  faultsVisible: false,        // 断层图层默认关闭
+  faultGroup3d: null,          // 3D 断层图层组
+  intensityData: null,         // 当前加载的烈度等值线数据
+  intensityVisible: true,      // 烈度图有数据时默认显示
+  intensityGroup3d: null,      // 3D 烈度等值线图层组
+  datePickerTarget: null       // 当前打开的日期输入框
 };
 
 // 检测是否为移动端
@@ -78,10 +88,16 @@ async function init() {
 
     console.log('2. 绑定事件...');
     bindEvents();
+    updateLegendVisibility();
 
     console.log('3. 初始化3D地球...');
     await initGlobe();
     console.log('3D地球初始化完成');
+
+    // 活动断裂带图层：本地数据，异步加载不阻塞首屏
+    loadFaultData().catch(err => {
+      console.warn('活动断裂带数据加载失败:', err);
+    });
 
     // 2D 地图改为首次切换到 2D 模式时再加载，缩短 3D 首屏时间
     console.log('3.5. 2D地图改为按需加载');
@@ -100,6 +116,11 @@ async function init() {
     console.log('5. 加载地震数据...');
     await loadEarthquakeData();
     console.log('地震数据加载完成');
+
+    // 烈度等值线：需要先用地震目录判断哪些事件有对应产品
+    loadIntensityData().catch(err => {
+      console.warn('烈度图数据加载失败:', err);
+    });
 
     console.log('6. 启动定时刷新...');
     startAutoRefresh();
@@ -122,18 +143,22 @@ async function init() {
 function setDefaultDates() {
   const today = new Date();
   const weekAgo = new Date(today - 7 * 24 * 60 * 60 * 1000);
+  setDateRange(formatDate(weekAgo), formatDate(today));
+}
 
-  // 桌面端
-  const endDate = document.getElementById('end-date');
-  const startDate = document.getElementById('start-date');
-  if (endDate) endDate.value = formatDate(today);
-  if (startDate) startDate.value = formatDate(weekAgo);
-
-  // 移动端
-  const mobileEndDate = document.getElementById('mobile-end-date');
-  const mobileStartDate = document.getElementById('mobile-start-date');
-  if (mobileEndDate) mobileEndDate.value = formatDate(today);
-  if (mobileStartDate) mobileStartDate.value = formatDate(weekAgo);
+/**
+ * 同步桌面端与移动端的日期输入框
+ * 两端共用同一份筛选状态，避免抽屉里改了日期但桌面端没变
+ */
+function setDateRange(start, end) {
+  ['start-date', 'mobile-start-date'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = start;
+  });
+  ['end-date', 'mobile-end-date'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.value = end;
+  });
 }
 
 function formatDate(date) {
@@ -178,38 +203,558 @@ function isValidCoordinate(lat, lng) {
  * @param {string} period - 周期类型：day | week | month
  */
 function updateDateRangeByPeriod(period) {
+  state.activePeriod = period;
   const today = new Date();
-  const endDateInput = document.getElementById('end-date');
-  const startDateInput = document.getElementById('start-date');
-  
-  if (!endDateInput || !startDateInput) return;
-  
-  // 结束日期始终为今天
-  endDateInput.value = formatDate(today);
-  
+
   // 根据周期计算开始日期
   let startDate;
   switch (period) {
     case 'day':
-      // 过去24小时
       startDate = new Date(today - 24 * 60 * 60 * 1000);
       break;
     case 'week':
-      // 过去7天
       startDate = new Date(today - 7 * 24 * 60 * 60 * 1000);
       break;
     case 'month':
-      // 过去30天
       startDate = new Date(today - 30 * 24 * 60 * 60 * 1000);
       break;
     default:
-      // 默认过去24小时
       startDate = new Date(today - 24 * 60 * 60 * 1000);
   }
-  
-  startDateInput.value = formatDate(startDate);
-  
-  console.log(`[日期更新] ${period}: ${startDateInput.value} ~ ${endDateInput.value}`);
+
+  setDateRange(formatDate(startDate), formatDate(today));
+  alignDateInputsToAvailableData();
+  console.log(`[日期更新] ${period}: ${document.getElementById('start-date')?.value} ~ ${document.getElementById('end-date')?.value}`);
+}
+
+/* ============================================================
+ * 可用日期：只开放当前地震目录中实际有数据的日期
+ * 数据依据：Wolfx/CENC 目录中的发震时间，按浏览器本地时区归到自然日
+ * ============================================================ */
+
+function localDateKey(value) {
+  const d = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return formatDate(d);
+}
+
+function refreshAvailableDates() {
+  state.availableDates = new Set();
+  state.earthquakes.forEach(eq => {
+    const key = localDateKey(eq.time || eq.timeStr);
+    if (key) state.availableDates.add(key);
+  });
+  const sorted = [...state.availableDates].sort();
+  state.availableDateRange = sorted.length
+    ? { min: sorted[0], max: sorted[sorted.length - 1] }
+    : null;
+  alignDateInputsToAvailableData();
+  updateDateHints();
+  if (state.datePickerTarget) renderDatePicker();
+}
+
+function alignDateInputsToAvailableData() {
+  const sorted = [...state.availableDates].sort();
+  if (!sorted.length) return;
+
+  const min = sorted[0];
+  const max = sorted[sorted.length - 1];
+  ['start-date', 'end-date', 'mobile-start-date', 'mobile-end-date'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.min = min;
+      el.max = max;
+    }
+  });
+
+  const startValue = document.getElementById('start-date')?.value || min;
+  const endValue = document.getElementById('end-date')?.value || max;
+  const snappedStart = state.availableDates.has(startValue)
+    ? startValue
+    : (sorted.find(d => d >= startValue) || max);
+  const snappedEnd = state.availableDates.has(endValue)
+    ? endValue
+    : ([...sorted].reverse().find(d => d <= endValue) || min);
+
+  setDateRange(snappedStart <= snappedEnd ? snappedStart : snappedEnd,
+               snappedStart <= snappedEnd ? snappedEnd : snappedStart);
+}
+
+function updateDateHints() {
+  const sorted = [...state.availableDates].sort();
+  const text = sorted.length
+    ? `当前地震目录有 ${sorted.length} 天数据（${sorted[0]} ~ ${sorted[sorted.length - 1]}）；灰色日期不可选。`
+    : '暂无可用日期数据，请稍后刷新。';
+  ['date-hint', 'mobile-date-hint'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = text;
+  });
+}
+
+function openDatePicker(input) {
+  state.datePickerTarget = input;
+  renderDatePicker();
+}
+
+function closeDatePicker() {
+  document.getElementById('date-picker-popup')?.remove();
+  state.datePickerTarget = null;
+}
+
+function renderDatePicker(monthCursor) {
+  const target = state.datePickerTarget;
+  if (!target) return;
+
+  let popup = document.getElementById('date-picker-popup');
+  if (!popup) {
+    popup = document.createElement('div');
+    popup.id = 'date-picker-popup';
+    popup.className = 'date-picker-popup';
+    // 内部点击（尤其是切月后重绘）不应冒泡到 document 的「点击外部关闭」逻辑
+    popup.addEventListener('click', e => e.stopPropagation());
+    document.body.appendChild(popup);
+  }
+
+  const sorted = [...state.availableDates].sort();
+  const anchor = monthCursor
+    ? monthCursor
+    : (target.value && state.availableDates.has(target.value)
+        ? new Date(`${target.value}T00:00:00`)
+        : (sorted.length ? new Date(`${sorted[sorted.length - 1]}T00:00:00`) : new Date()));
+  const year = anchor.getFullYear();
+  const month = anchor.getMonth();
+
+  // 周一为一周起点
+  const firstDay = new Date(year, month, 1);
+  const offset = (firstDay.getDay() + 6) % 7;
+  const gridStart = new Date(year, month, 1 - offset);
+
+  let cells = '';
+  for (let i = 0; i < 42; i++) {
+    const d = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+    const key = formatDate(d);
+    const hasData = state.availableDates.has(key);
+    const selected = key === target.value;
+    const muted = d.getMonth() === month ? '' : ' style="opacity:.55"';
+    cells += `<button type="button" class="date-picker-day${hasData ? ' has-data' : ''}${selected ? ' selected' : ''}"` +
+             ` data-date="${key}"${hasData ? '' : ' disabled'} aria-label="${key}${hasData ? ' 有数据' : ' 无数据'}"${muted}>${d.getDate()}</button>`;
+  }
+
+  popup.innerHTML = `
+    <div class="date-picker-head">
+      <button type="button" class="date-picker-nav" data-nav="prev" aria-label="上个月">‹</button>
+      <div class="date-picker-title">${year} 年 ${month + 1} 月</div>
+      <button type="button" class="date-picker-nav" data-nav="next" aria-label="下个月">›</button>
+    </div>
+    <div class="date-picker-grid">
+      ${['一','二','三','四','五','六','日'].map(w => `<div class="date-picker-weekday">${w}</div>`).join('')}
+      ${cells}
+    </div>
+    <div class="date-picker-foot">绿色 = 有地震记录，灰色 = 无数据不可选</div>
+  `;
+
+  popup.querySelector('[data-nav="prev"]').addEventListener('click', () => renderDatePicker(new Date(year, month - 1, 1)));
+  popup.querySelector('[data-nav="next"]').addEventListener('click', () => renderDatePicker(new Date(year, month + 1, 1)));
+  popup.querySelectorAll('.date-picker-day.has-data').forEach(btn => {
+    btn.addEventListener('click', () => selectPickerDate(btn.dataset.date));
+  });
+
+  const rect = target.getBoundingClientRect();
+  popup.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - 340))}px`;
+  popup.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - 300))}px`;
+}
+
+function selectPickerDate(key) {
+  const target = state.datePickerTarget;
+  if (!target || !state.availableDates.has(key)) return;
+
+  let start = document.getElementById('start-date')?.value || key;
+  let end = document.getElementById('end-date')?.value || key;
+  if (target.id.includes('start')) {
+    start = key;
+    if (start > end) end = key;
+  } else {
+    end = key;
+    if (end < start) start = key;
+  }
+  setDateRange(start, end);
+  state.activePeriod = null; // 手动选日期后，刷新不再按快捷周期重置
+  closeDatePicker();
+}
+
+/* ============================================================
+ * 烈度筛选：直接使用 CENC 速报的「最大烈度」字段
+ * 文献/接口说明见 README「数据来源」
+ * ============================================================ */
+
+function getIntensityRange() {
+  const mobileMin = document.getElementById('mobile-intensity-min');
+  const mobileMax = document.getElementById('mobile-intensity-max');
+  const desktopMin = document.getElementById('intensity-min');
+  const desktopMax = document.getElementById('intensity-max');
+
+  let min = parseFloat(mobileMin?.value ?? desktopMin?.value ?? 1);
+  let max = parseFloat(mobileMax?.value ?? desktopMax?.value ?? 12);
+  if (!Number.isFinite(min)) min = 1;
+  if (!Number.isFinite(max)) max = 12;
+  if (min > max) [min, max] = [max, min];
+  return { min, max };
+}
+
+function syncIntensityInputs(sourceId) {
+  const pairs = [
+    ['intensity-min', 'mobile-intensity-min'],
+    ['intensity-max', 'mobile-intensity-max']
+  ];
+  pairs.forEach(([desktopId, mobileId]) => {
+    const a = document.getElementById(desktopId);
+    const b = document.getElementById(mobileId);
+    if (!a || !b) return;
+    if (sourceId === desktopId || (!sourceId && document.activeElement === a)) {
+      b.value = a.value;
+    } else if (sourceId === mobileId || (!sourceId && document.activeElement === b)) {
+      a.value = b.value;
+    }
+  });
+}
+
+function passesIntensity(eq) {
+  const { min, max } = getIntensityRange();
+  const isFullRange = min <= 1 && max >= 12;
+  // 未测定烈度的记录只在全范围时保留，避免用估算值冒充实测烈度
+  if (eq.intensity === null || eq.intensity === undefined) return isFullRange;
+  return eq.intensity >= min && eq.intensity <= max;
+}
+
+/* ============================================================
+ * 活动断裂带图层
+ * 数据源：中国地震台网中心 CENC 在线地图「断裂带」图层
+ *   https://www.cenc.ac.cn/earthquake-manage-publish-web/product-list/20261217201735/interactive-map
+ *   接口：/prodlaunch-web-backend/open/data/static?code=active_fault
+ * ============================================================ */
+
+async function loadFaultData() {
+  const response = await fetch('./data/cn-active-faults.json');
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const json = await response.json();
+  state.faults = Array.isArray(json.features) ? json.features : [];
+  renderFaults3D();
+  if (state.map2d) renderFaults2D();
+  updateFaultToggleUI();
+  console.log(`[断层] 已加载 ${state.faults.length} 条活动断层`);
+}
+
+function setSpherePoint(v, lat, lng, radius) {
+  const phi = (90 - lat) * Math.PI / 180;
+  const theta = (lng + 180) * Math.PI / 180;
+  return v.set(
+    -(Math.sin(phi) * Math.cos(theta)) * radius,
+    Math.cos(phi) * radius,
+    Math.sin(phi) * Math.sin(theta) * radius
+  );
+}
+
+function renderFaults3D() {
+  const group = state.faultGroup3d;
+  if (!group || !window.THREE) return;
+  while (group.children.length) {
+    const child = group.children.pop();
+    child.geometry?.dispose();
+    child.material?.dispose();
+  }
+
+  // 分级改用不透明度：年代越远越透明，线宽保持一致
+  const OPACITY = [0.22, 0.45, 0.7, 1.0]; // 时代不明/更老 → 早中更新世 → 晚更新世 → 全新世
+  const radius = 1.006;
+  const counts = [0, 0, 0, 0];
+  state.faults.forEach(f => {
+    const c = f.c || [];
+    const g = f.g || 0;
+    for (let i = 0; i < c.length - 1; i++) {
+      if (c[i][0] !== c[i + 1][0] || c[i][1] !== c[i + 1][1]) counts[g]++;
+    }
+  });
+
+  const a = new THREE.Vector3();
+  const b = new THREE.Vector3();
+  counts.forEach((segments, grade) => {
+    if (!segments) return;
+    const positions = new Float32Array(segments * 6);
+    let o = 0;
+    const put = (v) => {
+      positions[o++] = v.x;
+      positions[o++] = v.y;
+      positions[o++] = v.z;
+    };
+    state.faults.forEach(f => {
+      if ((f.g || 0) !== grade) return;
+      const c = f.c || [];
+      for (let i = 0; i < c.length - 1; i++) {
+        if (c[i][0] === c[i + 1][0] && c[i][1] === c[i + 1][1]) continue;
+        setSpherePoint(a, c[i][1], c[i][0], radius);
+        setSpherePoint(b, c[i + 1][1], c[i + 1][0], radius);
+        put(a);
+        put(b);
+      }
+    });
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const material = new THREE.LineBasicMaterial({
+      color: 0x00d9a5,
+      transparent: true,
+      opacity: OPACITY[grade],
+      depthWrite: false
+    });
+    group.add(new THREE.LineSegments(geometry, material));
+  });
+  group.visible = state.faultsVisible;
+}
+
+function renderFaults2D() {
+  const map = state.map2d;
+  if (!map || !map.isStyleLoaded()) return;
+  const data = {
+    type: 'FeatureCollection',
+    features: state.faults.map(f => ({
+      type: 'Feature',
+      properties: { name: f.n, grade: f.g || 0 },
+      geometry: { type: 'LineString', coordinates: f.c }
+    }))
+  };
+
+  if (map.getSource('cn-faults')) {
+    map.getSource('cn-faults').setData(data);
+  } else {
+    map.addSource('cn-faults', { type: 'geojson', data });
+  }
+  if (!map.getLayer('cn-faults-line')) {
+    map.addLayer({
+      id: 'cn-faults-line',
+      type: 'line',
+      source: 'cn-faults',
+      paint: {
+        'line-color': '#00d9a5',
+        'line-width': 1.2,
+        'line-opacity': [
+          'case',
+          ['==', ['get', 'grade'], 3], 1.0,
+          ['==', ['get', 'grade'], 2], 0.7,
+          ['==', ['get', 'grade'], 1], 0.45,
+          0.22
+        ]
+      }
+    });
+  }
+  map.setLayoutProperty('cn-faults-line', 'visibility', state.faultsVisible ? 'visible' : 'none');
+}
+
+function toggleFaultLayer() {
+  state.faultsVisible = !state.faultsVisible;
+  if (state.faultGroup3d) state.faultGroup3d.visible = state.faultsVisible;
+  if (state.map2d?.getLayer('cn-faults-line')) {
+    state.map2d.setLayoutProperty('cn-faults-line', 'visibility', state.faultsVisible ? 'visible' : 'none');
+  }
+  updateFaultToggleUI();
+}
+
+function updateFaultToggleUI() {
+  const btn = document.getElementById('map-fault-toggle');
+  if (!btn) return;
+  btn.classList.toggle('active', state.faultsVisible);
+  btn.setAttribute('aria-pressed', String(state.faultsVisible));
+  btn.title = state.faultsVisible ? '隐藏活动断裂带（年代越远越透明）' : '显示活动断裂带（年代越远越透明）';
+  updateLegendVisibility();
+}
+
+// 图层图例随图层显隐：断裂带 / 烈度等值线仅在对应图层开启且有数据时显示
+function updateLegendVisibility() {
+  const showFault = state.faultsVisible && state.faults.length > 0;
+  const showIntensity = state.intensityVisible && !!state.intensityData;
+  document.querySelectorAll('[data-legend-layer="fault"]').forEach(el => {
+    el.style.display = showFault ? 'flex' : 'none';
+  });
+  document.querySelectorAll('[data-legend-layer="intensity"]').forEach(el => {
+    el.style.display = showIntensity ? 'flex' : 'none';
+  });
+}
+
+/* ============================================================
+ * 烈度等值线图层
+ * 数据：CENC 在线「预测烈度-等值线图」图层 GeoJSON
+ * 本地内置会宁 5.8 级地震；部署环境可经 /api/cenc 代理动态取其他事件
+ * ============================================================ */
+
+function productIdFromTime(value) {
+  if (!value) return null;
+  const m = String(value).match(/(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+  if (m) return `${m[1]}${m[2]}${m[3]}${m[4]}${m[5]}${m[6]}`;
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return null;
+  return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
+}
+
+function intensityColor(intensity) {
+  if (intensity < 5) return '#e8e8e8';
+  if (intensity < 6) return '#ffff86';
+  if (intensity < 7) return '#f8d489';
+  if (intensity < 8) return '#f2a985';
+  if (intensity < 9) return '#eb622d';
+  return '#a4261b';
+}
+
+async function loadIntensityData() {
+  // 内置数据：2026-12-14 甘肃会宁 5.8 级地震（新闻中那张烈度图对应事件）
+  const hasBundled = state.earthquakes.some(eq => productIdFromTime(eq.time || eq.timeStr) === '20261214051319');
+  if (hasBundled) {
+    try {
+      const response = await fetch('./data/intensity-20261214051319.json');
+      if (response.ok) {
+        state.intensityData = await response.json();
+        renderIntensityLayers();
+        updateIntensityToggleUI();
+        console.log(`[烈度] 已加载 ${state.intensityData.place} 等值线`);
+        return;
+      }
+    } catch (e) {
+      console.warn('[烈度] 内置数据读取失败:', e.message);
+    }
+  }
+
+  // 其他事件：部署环境通过 Vercel 函数代理 CENC 接口（浏览器直连会被 CORS 拦截）
+  const target = state.earthquakes.find(eq => (eq.mag || 0) >= 5 && productIdFromTime(eq.time || eq.timeStr));
+  if (target) await tryLoadIntensityForEvent(target);
+}
+
+async function tryLoadIntensityForEvent(eq) {
+  const id = productIdFromTime(eq.time || eq.timeStr);
+  if (!id) return;
+  try {
+    const layersRes = await fetch(`/api/cenc?path=${encodeURIComponent(`open/data/${id}/mapLayer`)}`);
+    if (!layersRes.ok) return;
+    const layersJson = await layersRes.json();
+    const layer = (layersJson.data || []).find(l => l.code === 'predicted-intensity-contourline');
+    if (!layer) return;
+
+    const dataRes = await fetch(`/api/cenc?path=${encodeURIComponent(`open/data/mapLayer/${layer.id}`)}`);
+    if (!dataRes.ok) return;
+    const dataJson = await dataRes.json();
+    const geojson = JSON.parse(dataJson.data['predicted-intensity-contourline']);
+    state.intensityData = {
+      eventId: id,
+      time: eq.timeStr,
+      place: eq.place,
+      magnitude: eq.mag,
+      layerId: layer.id,
+      source: 'CENC 在线地图 - 预测烈度-等值线图',
+      geojson
+    };
+    renderIntensityLayers();
+    updateIntensityToggleUI();
+  } catch (e) {
+    console.warn('[烈度] 动态加载失败:', e.message);
+  }
+}
+
+function renderIntensityLayers() {
+  const data = state.intensityData;
+  if (!data?.geojson) return;
+
+  // 3D：把多边形环投影成球面等值线（不填充），按烈度着色
+  const group = state.intensityGroup3d;
+  if (group && window.THREE) {
+    while (group.children.length) {
+      const child = group.children.pop();
+      child.geometry?.dispose();
+      child.material?.dispose();
+    }
+    let count = 0;
+    data.geojson.features.forEach(f => {
+      const polys = f.geometry.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry.coordinates];
+      polys.forEach(poly => poly.forEach(ring => { count += Math.max(0, ring.length - 1); }));
+    });
+    if (count) {
+      const positions = new Float32Array(count * 6);
+      const colors = new Float32Array(count * 6);
+      const p1 = new THREE.Vector3();
+      const p2 = new THREE.Vector3();
+      let o = 0;
+      const put = (v, color) => {
+        positions[o] = v.x; positions[o + 1] = v.y; positions[o + 2] = v.z;
+        colors[o] = color.r; colors[o + 1] = color.g; colors[o + 2] = color.b;
+        o += 3;
+      };
+      data.geojson.features.forEach(f => {
+        const color = new THREE.Color(intensityColor(f.properties?.INT ?? 0));
+        const polys = f.geometry.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry.coordinates];
+        polys.forEach(poly => poly.forEach(ring => {
+          for (let i = 0; i < ring.length - 1; i++) {
+            setSpherePoint(p1, ring[i][1], ring[i][0], 1.01);
+            setSpherePoint(p2, ring[i + 1][1], ring[i + 1][0], 1.01);
+            put(p1, color); put(p2, color);
+          }
+        }));
+      });
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+      const material = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.95 });
+      group.add(new THREE.LineSegments(geometry, material));
+    }
+    group.visible = state.intensityVisible;
+  }
+
+  // 2D：按 INT 分级填充 + 描边
+  const map = state.map2d;
+  if (map && map.isStyleLoaded()) {
+    if (map.getSource('cenc-intensity')) map.getSource('cenc-intensity').setData(data.geojson);
+    else map.addSource('cenc-intensity', { type: 'geojson', data: data.geojson });
+    const colorExpr = [
+      'case',
+      ['<', ['get', 'INT'], 5], '#e8e8e8',
+      ['<', ['get', 'INT'], 6], '#ffff86',
+      ['<', ['get', 'INT'], 7], '#f8d489',
+      ['<', ['get', 'INT'], 8], '#f2a985',
+      ['<', ['get', 'INT'], 9], '#eb622d',
+      '#a4261b'
+    ];
+    if (!map.getLayer('cenc-intensity-fill')) {
+      map.addLayer({
+        id: 'cenc-intensity-fill', type: 'fill', source: 'cenc-intensity',
+        paint: { 'fill-color': colorExpr, 'fill-opacity': 0.42 }
+      });
+    }
+    if (!map.getLayer('cenc-intensity-line')) {
+      map.addLayer({
+        id: 'cenc-intensity-line', type: 'line', source: 'cenc-intensity',
+        paint: { 'line-color': colorExpr, 'line-width': 1.6, 'line-opacity': 0.9 }
+      });
+    }
+    ['cenc-intensity-fill', 'cenc-intensity-line'].forEach(id => {
+      map.setLayoutProperty(id, 'visibility', state.intensityVisible ? 'visible' : 'none');
+    });
+  }
+}
+
+function toggleIntensityLayer() {
+  state.intensityVisible = !state.intensityVisible;
+  if (state.intensityGroup3d) state.intensityGroup3d.visible = state.intensityVisible;
+  const map = state.map2d;
+  if (map?.getLayer('cenc-intensity-fill')) {
+    ['cenc-intensity-fill', 'cenc-intensity-line'].forEach(id => {
+      map.setLayoutProperty(id, 'visibility', state.intensityVisible ? 'visible' : 'none');
+    });
+  }
+  updateIntensityToggleUI();
+}
+
+function updateIntensityToggleUI() {
+  const btn = document.getElementById('map-intensity-toggle');
+  if (!btn) return;
+  const active = state.intensityVisible && !!state.intensityData;
+  btn.classList.toggle('active', active);
+  btn.setAttribute('aria-pressed', String(active));
+  btn.title = active ? '隐藏烈度等值线（CENC）' : '显示烈度等值线（CENC）';
+  updateLegendVisibility();
 }
 
 /**
@@ -491,7 +1036,19 @@ async function initGlobe() {
   const chinaBordersGroup = new THREE.Group();
   chinaBordersGroup.visible = false;
   earthGroup.add(chinaBordersGroup);
-  
+
+  // 活动断裂带组
+  const faultGroup3d = new THREE.Group();
+  faultGroup3d.visible = state.faultsVisible;
+  earthGroup.add(faultGroup3d);
+  state.faultGroup3d = faultGroup3d;
+
+  // 烈度等值线组
+  const intensityGroup3d = new THREE.Group();
+  intensityGroup3d.visible = state.intensityVisible;
+  earthGroup.add(intensityGroup3d);
+  state.intensityGroup3d = intensityGroup3d;
+
   // 地震标记组
   const markersGroup = new THREE.Group();
   earthGroup.add(markersGroup);
@@ -529,6 +1086,8 @@ async function initGlobe() {
     earth,
     bordersGroup,
     chinaBordersGroup,
+    faultGroup3d,
+    intensityGroup3d,
     markersGroup,
     ripplesGroup,
     markers: [],
@@ -704,6 +1263,10 @@ async function initMap2D() {
   });
 
   state.map2d = map;
+
+  // 首次加载 2D 地图后叠加活动断层与烈度等值线图层
+  renderFaults2D();
+  renderIntensityLayers();
 
   // 设置默认地图模式按钮状态
   updateMapModeButtons();
@@ -1739,6 +2302,7 @@ function bindEvents() {
   }
   if (resetFilterBtn) {
     resetFilterBtn.addEventListener('click', () => {
+      state.activePeriod = 'week';
       setDefaultDates();
       document.querySelectorAll('.quick-filter-item').forEach(i => i.classList.remove('active'));
       const weekFilter = document.querySelector('[data-period="week"]');
@@ -1762,6 +2326,35 @@ function bindEvents() {
       filterAndDisplay();
     });
   }
+
+  // 烈度筛选（桌面端 + 移动端抽屉）
+  ['intensity-min', 'intensity-max', 'mobile-intensity-min', 'mobile-intensity-max'].forEach(id => {
+    document.getElementById(id)?.addEventListener('change', () => {
+      syncIntensityInputs(id);
+      filterAndDisplay();
+    });
+  });
+
+  // 日期输入：打开自定义日历（只列出有数据的日期）
+  ['start-date', 'end-date', 'mobile-start-date', 'mobile-end-date'].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      // 再次点击当前已展开的选择框：收起面板
+      if (state.datePickerTarget === el && document.getElementById('date-picker-popup')) {
+        closeDatePicker();
+        return;
+      }
+      openDatePicker(el);
+    });
+  });
+  document.addEventListener('click', (e) => {
+    if (state.datePickerTarget && !e.target.closest('#date-picker-popup') && !e.target.closest('.date-field')) {
+      closeDatePicker();
+    }
+  });
 
   // 桌面端：刷新按钮
   const refreshBtn = document.getElementById('refresh-btn');
@@ -1807,6 +2400,18 @@ function bindEvents() {
   const resetBtn = document.getElementById('map-reset');
   const mode3dBtn = document.getElementById('map-mode-3d');
   const mode2dBtn = document.getElementById('map-mode-2d');
+  const faultToggleBtn = document.getElementById('map-fault-toggle');
+  const intensityToggleBtn = document.getElementById('map-intensity-toggle');
+
+  if (faultToggleBtn) {
+    faultToggleBtn.addEventListener('click', toggleFaultLayer);
+  }
+  if (intensityToggleBtn) {
+    intensityToggleBtn.addEventListener('click', () => {
+      if (!state.intensityData) loadIntensityData();
+      toggleIntensityLayer();
+    });
+  }
 
   // 地图模式切换
   if (mode3dBtn) {
@@ -1951,6 +2556,7 @@ function bindMobileEvents() {
   const mobileResetFilter = document.getElementById('mobile-reset-filter');
   if (mobileResetFilter) {
     mobileResetFilter.addEventListener('click', () => {
+      state.activePeriod = 'week';
       setDefaultDates();
       document.querySelectorAll('.mobile-filter-btn').forEach(b => b.classList.remove('active'));
       const weekFilter = document.querySelector('.mobile-filter-btn[data-period="week"]');
@@ -2122,6 +2728,9 @@ async function loadEarthquakeData() {
     const data = await fetchWolfxData();
     state.earthquakes = data;
 
+    // 根据本次实际目录重算可选日期（无数据的日期不可选）
+    refreshAvailableDates();
+
     // 计算各时间范围的地震数量统计
     updateTimeRangeCounts();
 
@@ -2134,6 +2743,9 @@ async function loadEarthquakeData() {
     // 使用模拟数据作为降级方案
     console.log('[降级] 使用模拟数据');
     state.earthquakes = getMockEarthquakeData();
+
+    // 离线示例数据同样按实际日期约束日期选择器
+    refreshAvailableDates();
 
     // 计算各时间范围的地震数量统计
     updateTimeRangeCounts();
@@ -2283,7 +2895,12 @@ function parseWolfxData(data) {
       const timeStr = item.time || item.ReportTime;
       const timestamp = new Date(timeStr).getTime();
 
-      // 不再这里进行日期筛选，保留所有数据，筛选在 filterAndDisplay 中进行
+      // 不在这一步做日期筛选，保留所有数据，筛选在 filterAndDisplay 中进行
+      // intensity 为 CENC「最大烈度」（中国源为 1-12 的整数），缺失时保留 null，不用估算值冒充实测
+      const intensityValue = parseInt(item.intensity, 10);
+      const intensity = Number.isFinite(intensityValue) && intensityValue >= 1 && intensityValue <= 12
+        ? intensityValue
+        : null;
 
       earthquakes.push({
         id: item.EventID || key,
@@ -2294,7 +2911,7 @@ function parseWolfxData(data) {
         depth: parseFloat(item.depth) || 0,
         latitude: parseFloat(item.latitude) || 0,
         longitude: parseFloat(item.longitude) || 0,
-        intensity: item.intensity,
+        intensity,
         type: item.type,
         source: 'cenc'
       });
@@ -2370,6 +2987,9 @@ function filterAndDisplay() {
   if (desktopMagMin && mobileMagMin) desktopMagMin.value = mobileMagMin.value;
   if (desktopMagMax && mobileMagMax) desktopMagMax.value = mobileMagMax.value;
 
+  // 烈度输入两端同步（数据源为 CENC 最大烈度）
+  syncIntensityInputs();
+
   // 获取日期范围（按本地时区解析，避免 UTC 偏移）
   const startDateInput = document.getElementById('start-date');
   const endDateInput = document.getElementById('end-date');
@@ -2387,8 +3007,8 @@ function filterAndDisplay() {
   };
 
   const allQuakes = [...state.earthquakes];
-  state.domesticQuakes = allQuakes.filter(eq => isDomestic(eq.place) && filterByMag(eq) && filterByDate(eq));
-  state.overseasQuakes = allQuakes.filter(eq => !isDomestic(eq.place) && filterByMag(eq) && filterByDate(eq));
+  state.domesticQuakes = allQuakes.filter(eq => isDomestic(eq.place) && filterByMag(eq) && filterByDate(eq) && passesIntensity(eq));
+  state.overseasQuakes = allQuakes.filter(eq => !isDomestic(eq.place) && filterByMag(eq) && filterByDate(eq) && passesIntensity(eq));
 
   // 更新地球标记
   const allFiltered = [...state.domesticQuakes, ...state.overseasQuakes];
@@ -2660,7 +3280,19 @@ function showDetail(eq) {
           </div>
         </div>
 
-        <div class="detail-info-item span-2">
+        <div class="detail-info-item">
+          <div class="detail-info-icon">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 20h18M6 20V8m6 12V4m6 16v-9"/>
+            </svg>
+          </div>
+          <div class="detail-info-content">
+            <div class="detail-info-label">最大烈度</div>
+            <div class="detail-info-value">${eq.intensity != null ? `${eq.intensity} 度（CENC 速报）` : '未测定'}</div>
+          </div>
+        </div>
+
+        <div class="detail-info-item">
           <div class="detail-info-icon">
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="10"/>
@@ -2669,7 +3301,7 @@ function showDetail(eq) {
           </div>
           <div class="detail-info-content">
             <div class="detail-info-label">发震时刻</div>
-            <div class="detail-info-value">${timeStr}</div>
+            <div class="detail-info-value time-value">${timeStr}</div>
           </div>
         </div>
       </div>
@@ -2763,7 +3395,19 @@ function showMobileDetail(eq) {
           </div>
         </div>
 
-        <div class="mobile-detail-info-item span-2">
+        <div class="mobile-detail-info-item">
+          <div class="mobile-detail-icon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M3 20h18M6 20V8m6 12V4m6 16v-9"/>
+            </svg>
+          </div>
+          <div class="mobile-detail-content">
+            <div class="mobile-detail-label">最大烈度</div>
+            <div class="mobile-detail-value">${eq.intensity != null ? `${eq.intensity} 度（CENC 速报）` : '未测定'}</div>
+          </div>
+        </div>
+
+        <div class="mobile-detail-info-item">
           <div class="mobile-detail-icon">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
               <circle cx="12" cy="12" r="10"/>
@@ -2772,7 +3416,7 @@ function showMobileDetail(eq) {
           </div>
           <div class="mobile-detail-content">
             <div class="mobile-detail-label">发震时刻</div>
-            <div class="mobile-detail-value">${timeStr}</div>
+            <div class="mobile-detail-value time-value">${timeStr}</div>
           </div>
         </div>
       </div>
@@ -2877,8 +3521,8 @@ function updateTimeRangeCounts() {
   const oneDay = 24 * 60 * 60 * 1000;
 
   // 获取当前震级筛选条件
-  const minMag = parseFloat(document.getElementById('mag-min').value) || 0;
-  const maxMag = parseFloat(document.getElementById('mag-max').value) || 10;
+  const minMag = parseFloat(document.getElementById('mag-min')?.value ?? document.getElementById('mobile-mag-min')?.value ?? 0) || 0;
+  const maxMag = parseFloat(document.getElementById('mag-max')?.value ?? document.getElementById('mobile-mag-max')?.value ?? 10) || 10;
 
   const filterByMag = (eq) => {
     const mag = eq.mag || 0;
@@ -2888,19 +3532,19 @@ function updateTimeRangeCounts() {
   // 计算过去24小时的地震数量（考虑震级筛选）
   const dayCount = state.earthquakes.filter(eq => {
     const eqTime = new Date(eq.time || eq.timeStr).getTime();
-    return (baseTime - eqTime <= oneDay) && filterByMag(eq);
+    return (baseTime - eqTime <= oneDay) && filterByMag(eq) && passesIntensity(eq);
   }).length;
 
   // 计算过去7天的地震数量（考虑震级筛选）
   const weekCount = state.earthquakes.filter(eq => {
     const eqTime = new Date(eq.time || eq.timeStr).getTime();
-    return (baseTime - eqTime <= 7 * oneDay) && filterByMag(eq);
+    return (baseTime - eqTime <= 7 * oneDay) && filterByMag(eq) && passesIntensity(eq);
   }).length;
 
   // 计算过去30天的地震数量（考虑震级筛选）
   const monthCount = state.earthquakes.filter(eq => {
     const eqTime = new Date(eq.time || eq.timeStr).getTime();
-    return (baseTime - eqTime <= 30 * oneDay) && filterByMag(eq);
+    return (baseTime - eqTime <= 30 * oneDay) && filterByMag(eq) && passesIntensity(eq);
   }).length;
 
   // 更新DOM
