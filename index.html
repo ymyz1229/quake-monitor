@@ -2407,6 +2407,44 @@
       margin-right: 8px;
       border: 1px solid rgba(255,255,255,0.25);
     }
+
+    /* 2D 烈度等值线数值标注覆盖层 */
+    .intensity-label-layer {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .intensity-label {
+      position: absolute;
+      transform: translate(-50%, -50%);
+      padding: 1px 4px;
+      border-radius: 5px;
+      border: none;
+      background: rgba(10, 12, 18, 0.5);
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 10px;
+      font-weight: 500;
+      line-height: 1.15;
+      white-space: nowrap;
+      text-shadow: 0 1px 2px rgba(0,0,0,0.55);
+      pointer-events: none;
+    }
+    .intensity-label-leaders {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      overflow: visible;
+      pointer-events: none;
+    }
+    .intensity-label-leaders line {
+      stroke: rgba(255, 255, 255, 0.42);
+      stroke-width: 1;
+      stroke-dasharray: 2 2;
+      vector-effect: non-scaling-stroke;
+    }
   </style>
 </head>
 <body>
@@ -2616,7 +2654,7 @@
           <div class="legend-line"></div>
           <span>断裂带(透明度分级)</span>
         </div>
-        <div class="mobile-legend-item" data-legend-layer="intensity" title="CENC 预测烈度等值线">
+        <div class="mobile-legend-item" data-legend-layer="intensity" title="CENC 预测烈度等值线，线上标注预测烈度值">
           <div class="legend-swatch" style="background: #ffff86;"></div>
           <span>烈度等值线</span>
         </div>
@@ -2842,7 +2880,7 @@
             <div class="legend-line" style="opacity: 0.22;"></div>
             <span>断裂带 · 更早/不明</span>
           </div>
-          <div class="map-legend-item" data-legend-layer="intensity" title="中国地震台网中心「预测烈度-等值线图」">
+          <div class="map-legend-item" data-legend-layer="intensity" title="中国地震台网中心「预测烈度-等值线图」，线上标注为 CENC 预测烈度值（INT 原值）">
             <div class="legend-swatch" style="background: #ffff86;"></div>
             <span>烈度等值线（CENC 预测）</span>
           </div>

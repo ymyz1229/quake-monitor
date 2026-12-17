@@ -36,6 +36,7 @@ const state = {
   intensityData: null,         // 当前加载的烈度等值线数据
   intensityVisible: true,      // 烈度图有数据时默认显示
   intensityGroup3d: null,      // 3D 烈度等值线图层组
+  intensityLabels: [],         // 烈度等值线数值标注锚点（2D/3D 共用）
   datePickerTarget: null       // 当前打开的日期输入框
 };
 
@@ -657,9 +658,337 @@ async function tryLoadIntensityForEvent(eq) {
   }
 }
 
+/* ---------- 烈度等值线数值标注（2D/3D 共用 HTML 覆盖层 + 引线避让） ---------- */
+
+// 烈度数值显示阈值：等效缩放级别低于此值时隐藏全部数值标注（默认全景不显示）
+// 2D 直接使用 map.getZoom()；3D 按相机到地表的距离换算为等效缩放级别
+const INTENSITY_LABEL_MIN_ZOOM = 4.3;
+
+function ringPerimeterDeg(ring) {
+  let total = 0;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const a = ring[i], b = ring[i + 1];
+    const cosLat = Math.cos(((a[1] + b[1]) / 2) * Math.PI / 180);
+    total += Math.hypot((b[0] - a[0]) * cosLat, b[1] - a[1]);
+  }
+  return total;
+}
+
+function pointAlongRing(ring, fraction) {
+  const total = ringPerimeterDeg(ring);
+  if (total <= 0) return ring[0] || null;
+  let target = total * fraction;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const a = ring[i], b = ring[i + 1];
+    const cosLat = Math.cos(((a[1] + b[1]) / 2) * Math.PI / 180);
+    const seg = Math.hypot((b[0] - a[0]) * cosLat, b[1] - a[1]);
+    if (seg > 0 && target <= seg) {
+      const t = target / seg;
+      return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    }
+    target -= seg;
+  }
+  return ring[ring.length - 1];
+}
+
+function formatIntensityLabel(intensity) {
+  // 直接展示 CENC 图层 INT 原值（如 4.5、7.5），不四舍五入、不换算
+  return `${Number(intensity)}度`;
+}
+
+function buildIntensityLabelAnchors(geojson) {
+  const anchors = [];
+  (geojson.features || []).forEach(f => {
+    const intVal = Number(f.properties?.INT);
+    if (!Number.isFinite(intVal)) return;
+    const polys = f.geometry?.type === 'MultiPolygon' ? f.geometry.coordinates : [f.geometry?.coordinates];
+    let bestRing = null;
+    let bestLen = 0;
+    polys?.forEach(poly => poly?.forEach(ring => {
+      if (!Array.isArray(ring) || ring.length < 2) return;
+      const len = ringPerimeterDeg(ring);
+      if (len > bestLen) { bestLen = len; bestRing = ring; }
+    }));
+    if (!bestRing) return;
+    // 沿最长的一条等值线按弧长取点；线越长候选点越多
+    const fractions = bestLen >= 4 ? [0.2, 0.5, 0.8] : bestLen >= 1.5 ? [0.3, 0.7] : [0.5];
+    const entries = fractions.map(fr => {
+      const pt = pointAlongRing(bestRing, fr);
+      return pt ? { lng: pt[0], lat: pt[1], intVal, ringLen: bestLen, ring: bestRing } : null;
+    }).filter(Boolean);
+    entries.forEach((e, i) => {
+      e.mid = i === Math.floor(entries.length / 2);
+      anchors.push(e);
+    });
+  });
+
+  const levels = [...new Set(anchors.map(a => a.intVal))].sort((a, b) => b - a);
+  const primaryByLevel = new Map();
+  anchors.forEach(a => {
+    if (!a.mid) return;
+    const cur = primaryByLevel.get(a.intVal);
+    if (!cur || a.ringLen > cur.ringLen) primaryByLevel.set(a.intVal, a);
+  });
+
+  // 每个烈度级别先选一个主标注（高烈度优先，碰撞时允许带引线外移），其余作为补充标注
+  const primaries = [];
+  levels.forEach((lv, idx) => {
+    const pa = primaryByLevel.get(lv);
+    if (!pa) return;
+    pa.primary = true;
+    pa.levelIndex = idx;
+    primaries.push(pa);
+  });
+  const secondaries = anchors
+    .filter(a => !a.primary)
+    .sort((a, b) => b.intVal - a.intVal || b.ringLen - a.ringLen);
+
+  return [...primaries, ...secondaries].map(lb => {
+    const text = formatIntensityLabel(lb.intVal);
+    const label = {
+      lng: lb.lng,
+      lat: lb.lat,
+      intVal: lb.intVal,
+      ringLen: lb.ringLen,
+      primary: !!lb.primary,
+      levelIndex: lb.levelIndex,
+      text,
+      wpx: text.length * 7 + 8,
+      hpx: 15,
+      color: intensityColor(lb.intVal)
+    };
+    // 主标注额外生成沿等值线的候选点：放大后可在不重叠的位置直接压在线上，无需引线
+    if (lb.primary && lb.ring) {
+      const N = 32;
+      label.candidates = [];
+      for (let k = 0; k < N; k++) {
+        const off = Math.ceil(k / 2) * (k % 2 ? 1 : -1) / N;
+        const pt = pointAlongRing(lb.ring, ((0.5 + off) % 1 + 1) % 1);
+        if (pt) label.candidates.push({ lng: pt[0], lat: pt[1] });
+      }
+    }
+    return label;
+  });
+}
+
+function ensureIntensityLabelLayer(container, id) {
+  let layer = document.getElementById(id);
+  if (!layer || layer.parentElement !== container) {
+    layer?.remove();
+    layer = document.createElement('div');
+    layer.id = id;
+    layer.className = 'intensity-label-layer';
+    layer.innerHTML = '<svg class="intensity-label-leaders" aria-hidden="true"></svg>';
+    container.appendChild(layer);
+  }
+  return layer;
+}
+
+function renderIntensityLabelsInto(layer, key) {
+  layer.querySelectorAll('.intensity-label').forEach(el => el.remove());
+  const svg = layer.querySelector('.intensity-label-leaders');
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+  (state.intensityLabels || []).forEach(lb => {
+    const el = document.createElement('div');
+    el.className = 'intensity-label';
+    el.textContent = lb.text;
+    layer.appendChild(el);
+    lb[key] = el;
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    svg.appendChild(line);
+    lb[key + 'Line'] = line;
+  });
+}
+
+/**
+ * 屏幕空间标注布局：
+ * 1. 不冲突时直接贴在等值线锚点上；
+ * 2. 主标注（每个烈度级别一个）若与已有标注重叠，则沿簇外侧方向逐步外移并画引线；
+ * 3. 补充标注重叠时直接隐藏，避免低缩放级别堆成一团。
+ */
+function layoutIntensityLabels(layer, key, project, cw, ch) {
+  if (!layer) return;
+  if (!state.intensityVisible || !state.intensityData) {
+    layer.style.display = 'none';
+    return;
+  }
+  layer.style.display = '';
+  const labels = state.intensityLabels || [];
+  const projected = labels.map(lb => project(lb));
+  let cx = 0, cy = 0, n = 0;
+  projected.forEach(p => { if (p) { cx += p.x; cy += p.y; n++; } });
+  if (n) { cx /= n; cy /= n; } else { cx = cw / 2; cy = ch / 2; }
+
+  const placed = [];
+  const GAP = 2;
+  const overlaps = rect => placed.some(r =>
+    rect.x1 < r.x2 + GAP && rect.x2 > r.x1 - GAP &&
+    rect.y1 < r.y2 + GAP && rect.y2 > r.y1 - GAP
+  );
+  const inView = (x, y, w, h) =>
+    x > w / 2 - 4 && x < cw - w / 2 + 4 && y > h / 2 - 4 && y < ch - h / 2 + 4;
+
+  labels.forEach((lb, i) => {
+    const el = lb[key], line = lb[key + 'Line'];
+    if (!el || !line) return;
+    const p = projected[i];
+    let res = null;
+    if (p && p.x > -60 && p.x < cw + 60 && p.y > -60 && p.y < ch + 60) {
+      const halfW = lb.wpx / 2, halfH = lb.hpx / 2;
+      const baseRect = { x1: p.x - halfW, y1: p.y - halfH, x2: p.x + halfW, y2: p.y + halfH };
+      if (inView(p.x, p.y, lb.wpx, lb.hpx) && !overlaps(baseRect)) {
+        res = { x: p.x, y: p.y, leader: false };
+      } else if (lb.primary) {
+        // 先沿本级别等值线寻找可直接压线的空位（放大后通常无需引线）
+        if (lb.candidates?.length) {
+          for (let ci = 0; ci < lb.candidates.length; ci++) {
+            const c = lb.candidates[ci];
+            const q = project(c);
+            if (!q || !inView(q.x, q.y, lb.wpx, lb.hpx)) continue;
+            const rect = { x1: q.x - halfW, y1: q.y - halfH, x2: q.x + halfW, y2: q.y + halfH };
+            if (overlaps(rect)) continue;
+            res = { x: q.x, y: q.y, leader: false };
+            break;
+          }
+        }
+        if (!res) {
+          let ox = p.x - cx, oy = p.y - cy;
+          let baseAngle;
+          if (Math.hypot(ox, oy) > 0.5) {
+            baseAngle = Math.atan2(oy, ox);
+          } else {
+            // 锚点几乎位于簇中心时，按级别分配上/右/下/左方向，避免挤在同一侧
+            baseAngle = -Math.PI / 2 + (lb.levelIndex || 0) * (Math.PI * 2 / 4);
+          }
+          const angles = [0, 45, -45, 90, -90, 135, -135, 180].map(d => baseAngle + d * Math.PI / 180);
+          const radii = [12, 20, 28, 36, 46, 58, 72, 88];
+          outer:
+          for (let ri = 0; ri < radii.length; ri++) {
+            for (let ai = 0; ai < angles.length; ai++) {
+              const r = radii[ri];
+              const nx = p.x + Math.cos(angles[ai]) * r;
+              const ny = p.y + Math.sin(angles[ai]) * r;
+              if (!inView(nx, ny, lb.wpx, lb.hpx)) continue;
+              const rect = { x1: nx - halfW, y1: ny - halfH, x2: nx + halfW, y2: ny + halfH };
+              if (overlaps(rect)) continue;
+              res = { x: nx, y: ny, leader: true };
+              break outer;
+            }
+          }
+        }
+      }
+    }
+    if (!res) {
+      el.style.display = 'none';
+      line.style.display = 'none';
+      return;
+    }
+    el.style.display = '';
+    el.style.left = res.x.toFixed(1) + 'px';
+    el.style.top = res.y.toFixed(1) + 'px';
+    placed.push({
+      x1: res.x - lb.wpx / 2, y1: res.y - lb.hpx / 2,
+      x2: res.x + lb.wpx / 2, y2: res.y + lb.hpx / 2
+    });
+    if (res.leader) {
+      // 引线从等值线锚点连到标签矩形上离锚点最近的点
+      const tx = Math.min(Math.max(p.x, res.x - lb.wpx / 2), res.x + lb.wpx / 2);
+      const ty = Math.min(Math.max(p.y, res.y - lb.hpx / 2), res.y + lb.hpx / 2);
+      line.setAttribute('x1', p.x.toFixed(1));
+      line.setAttribute('y1', p.y.toFixed(1));
+      line.setAttribute('x2', tx.toFixed(1));
+      line.setAttribute('y2', ty.toFixed(1));
+      line.style.display = '';
+    } else {
+      line.style.display = 'none';
+    }
+  });
+}
+
+function renderIntensityLabels2D() {
+  const map = state.map2d;
+  if (!map) return;
+  const layer = ensureIntensityLabelLayer(map.getContainer(), 'intensity-labels-2d');
+  renderIntensityLabelsInto(layer, 'el2d');
+  if (!map.__intensityLabelsBound) {
+    map.__intensityLabelsBound = true;
+    map.on('move', updateIntensityLabels2D);
+    map.on('resize', updateIntensityLabels2D);
+  }
+  updateIntensityLabels2D();
+}
+
+function updateIntensityLabels2D() {
+  const map = state.map2d;
+  const layer = document.getElementById('intensity-labels-2d');
+  if (!map || !layer) return;
+  if (!state.intensityVisible || !state.intensityData || map.getZoom() < INTENSITY_LABEL_MIN_ZOOM) {
+    layer.style.display = 'none';
+    return;
+  }
+  const cw = map.getContainer().clientWidth;
+  const ch = map.getContainer().clientHeight;
+  if (!cw || !ch) return;
+  layoutIntensityLabels(layer, 'el2d', lb => {
+    const p = map.project([lb.lng, lb.lat]);
+    return { x: p.x, y: p.y };
+  }, cw, ch);
+}
+
+function renderIntensityLabels3D() {
+  const globe = state.globe;
+  const container = document.getElementById('globe-container');
+  if (!globe || !container) return;
+  const layer = ensureIntensityLabelLayer(container, 'intensity-labels-3d');
+  renderIntensityLabelsInto(layer, 'el3d');
+  updateIntensityLabels3D();
+}
+
+function updateIntensityLabels3D() {
+  const globe = state.globe;
+  const layer = document.getElementById('intensity-labels-3d');
+  if (!globe || !layer) return;
+  if (state.mapMode === '2d' || !state.intensityVisible || !state.intensityData) {
+    layer.style.display = 'none';
+    return;
+  }
+  const canvas = globe.renderer.domElement;
+  const w = canvas.clientWidth || canvas.width;
+  const h = canvas.clientHeight || canvas.height;
+  if (!w || !h) return;
+  const camera = globe.camera;
+  camera.updateMatrixWorld();
+  // 相机到地表的有向深度，换算成与 2D 可比的等效缩放级别
+  const camPos = camera.position;
+  const camDist = camPos.length();
+  const surfaceDepth = Math.max(camDist - 1, 0.05);
+  const pxPerDeg = (h / (2 * surfaceDepth * Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2))) * (Math.PI / 180);
+  const zoomEq = Math.log2((pxPerDeg * 360) / 512);
+  if (zoomEq < INTENSITY_LABEL_MIN_ZOOM) {
+    layer.style.display = 'none';
+    return;
+  }
+  const camDir = camPos.clone().normalize();
+  const world = new THREE.Vector3();
+  const proj = new THREE.Vector3();
+  const dir = new THREE.Vector3();
+  layoutIntensityLabels(layer, 'el3d', lb => {
+    setSpherePoint(world, lb.lat, lb.lng, 1.035);
+    globe.earthGroup.localToWorld(world);
+    // 仅地球正面可见的一侧显示标注
+    if (dir.copy(world).normalize().dot(camDir) <= 1 / camDist + 0.005) return null;
+    proj.copy(world).project(camera);
+    if (proj.z > 1) return null;
+    return { x: (proj.x * 0.5 + 0.5) * w, y: (-proj.y * 0.5 + 0.5) * h };
+  }, w, h);
+}
+
 function renderIntensityLayers() {
   const data = state.intensityData;
   if (!data?.geojson) return;
+
+  // 等值线数值标注锚点（2D/3D 共用）
+  state.intensityLabels = buildIntensityLabelAnchors(data.geojson);
 
   // 3D：把多边形环投影成球面等值线（不填充），按烈度着色
   const group = state.intensityGroup3d;
@@ -667,6 +996,7 @@ function renderIntensityLayers() {
     while (group.children.length) {
       const child = group.children.pop();
       child.geometry?.dispose();
+      child.material?.map?.dispose();
       child.material?.dispose();
     }
     let count = 0;
@@ -724,7 +1054,7 @@ function renderIntensityLayers() {
     if (!map.getLayer('cenc-intensity-fill')) {
       map.addLayer({
         id: 'cenc-intensity-fill', type: 'fill', source: 'cenc-intensity',
-        paint: { 'fill-color': colorExpr, 'fill-opacity': 0.42 }
+        paint: { 'fill-color': colorExpr, 'fill-opacity': 0.24 }
       });
     }
     if (!map.getLayer('cenc-intensity-line')) {
@@ -736,7 +1066,12 @@ function renderIntensityLayers() {
     ['cenc-intensity-fill', 'cenc-intensity-line'].forEach(id => {
       map.setLayoutProperty(id, 'visibility', state.intensityVisible ? 'visible' : 'none');
     });
+    // 2D 烈度数值标注（HTML 覆盖层，随地图平移缩放更新）
+    renderIntensityLabels2D();
   }
+
+  // 3D 烈度数值标注（HTML 覆盖层，随相机每帧更新）
+  if (state.globe) renderIntensityLabels3D();
 }
 
 function toggleIntensityLayer() {
@@ -748,6 +1083,8 @@ function toggleIntensityLayer() {
       map.setLayoutProperty(id, 'visibility', state.intensityVisible ? 'visible' : 'none');
     });
   }
+  updateIntensityLabels2D();
+  updateIntensityLabels3D();
   updateIntensityToggleUI();
 }
 
@@ -1112,6 +1449,10 @@ async function initGlobe() {
     updateMarkerSizes(camera, container);
 
     controls.update();
+
+    // 更新烈度等值线数值标注（定位、避让、引线；每帧随相机重算）
+    updateIntensityLabels3D();
+
     renderer.render(scene, camera);
   }
   animate();
