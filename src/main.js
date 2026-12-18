@@ -567,6 +567,7 @@ function updateFaultToggleUI() {
   btn.setAttribute('aria-pressed', String(state.faultsVisible));
   btn.title = state.faultsVisible ? '隐藏活动断裂带（年代越远越透明）' : '显示活动断裂带（年代越远越透明）';
   updateLegendVisibility();
+  updateDataInfoUI();
 }
 
 // 图层图例随图层显隐：断裂带 / 烈度等值线仅在对应图层开启且有数据时显示
@@ -579,6 +580,20 @@ function updateLegendVisibility() {
   document.querySelectorAll('[data-legend-layer="intensity"]').forEach(el => {
     el.style.display = showIntensity ? 'flex' : 'none';
   });
+}
+
+// 角落数据说明卡片：打开烈度/断层图层时显示对应定义、数据来源与官方链接
+function updateDataInfoUI() {
+  const card = document.getElementById('data-info-card');
+  if (!card) return;
+  const showIntensity = state.intensityVisible && !!state.intensityData;
+  const showFault = state.faultsVisible && state.faults.length > 0;
+  card.hidden = !(showIntensity || showFault);
+  card.querySelectorAll('[data-info-section]').forEach(sec => {
+    sec.hidden = sec.dataset.infoSection === 'intensity' ? !showIntensity : !showFault;
+  });
+  const official = card.querySelector('[data-official-intensity-links]');
+  if (official) official.hidden = state.intensityData?.eventId !== '20261214051319';
 }
 
 /* ============================================================
@@ -692,8 +707,8 @@ function pointAlongRing(ring, fraction) {
 }
 
 function formatIntensityLabel(intensity) {
-  // 直接展示 CENC 图层 INT 原值（如 4.5、7.5），不四舍五入、不换算
-  return `${Number(intensity)}度`;
+  // 只展示 CENC 图层 INT 数值原样（如 4.5、7.5），地图上不加单位「度」
+  return `${Number(intensity)}`;
 }
 
 function buildIntensityLabelAnchors(geojson) {
@@ -1096,6 +1111,7 @@ function updateIntensityToggleUI() {
   btn.setAttribute('aria-pressed', String(active));
   btn.title = active ? '隐藏烈度等值线（CENC）' : '显示烈度等值线（CENC）';
   updateLegendVisibility();
+  updateDataInfoUI();
 }
 
 /**

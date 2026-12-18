@@ -1,5 +1,5 @@
 /**
- * 官方地震相关报道聚合（仅显示 24 小时内的灾情报道）
+ * 官方地震相关报道聚合（仅显示 48 小时内的灾情报道）
  * 数据来源仅限国家级媒体/机构：
  *   - 中国新闻网（国务院侨办主管）：社会 / 滚动 RSS（标准 RSS，带精确发布时间，海外节点可访问）
  *   - 人民网（人民日报社）：社会 / 国际 RSS（补充）
@@ -11,7 +11,7 @@ const SOURCE_CNS = '中国新闻网';
 const SOURCE_PEOPLE = '人民网';
 const SOURCE_CEA = '中国地震局';
 
-// 中新网国家级 RSS：社会 + 滚动，24 小时内实时更新，Vercel 海外节点可访问
+// 中新网国家级 RSS：社会 + 滚动，48 小时内实时更新，Vercel 海外节点可访问
 const CNS_RSS = [
   'https://www.chinanews.com.cn/rss/society.xml',
   'https://www.chinanews.com.cn/rss/scroll-news.xml'
@@ -56,9 +56,9 @@ const EXCLUDE_PATTERNS = [
 
 const CACHE_TTL = 10 * 60 * 1000;
 const MAX_ITEMS = 10;
-const DAY_24 = 24 * 60 * 60 * 1000;   // 只显示 24 小时内的报道
-const CHANNEL_MAX_AGE = DAY_24;
-const RSS_MAX_AGE = DAY_24;
+const HOURS_48 = 48 * 60 * 60 * 1000; // 只显示 48 小时内的报道
+const CHANNEL_MAX_AGE = HOURS_48;
+const RSS_MAX_AGE = HOURS_48;
 
 let cache = { at: 0, items: null };
 
@@ -138,7 +138,7 @@ function parsePeopleChannel(html, now) {
   return items;
 }
 
-/** 解析标准 RSS（中新网 / 人民网），带 24 小时时效过滤 */
+/** 解析标准 RSS（中新网 / 人民网），带 48 小时时效过滤 */
 function parseRss(xml, now, source) {
   const items = [];
   const blocks = xml.match(/<item[\s>][\s\S]*?<\/item>/gi) || [];
@@ -245,7 +245,7 @@ async function collectNews() {
       })
   );
 
-  // 主源：中新网 RSS（国家级媒体，海外节点可访问，24 小时内实时更新）
+  // 主源：中新网 RSS（国家级媒体，海外节点可访问，48 小时内实时更新）
   const cnsTasks = CNS_RSS.map((feed) =>
     fetchText(feed)
       .then((xml) => {
