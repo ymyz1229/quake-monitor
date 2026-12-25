@@ -32,9 +32,10 @@ const state = {
   activePeriod: 'week',        // 当前快捷筛选周期，便于数据刷新后重新对齐
   faults: [],                  // 活动断裂带要素
   faultsVisible: false,        // 断层图层默认关闭
+  faultGradeVisible: [true, true, true, true], // 各活动时代显隐：0 更早/不明、1 早/中更新世、2 晚更新世、3 全新世
   faultGroup3d: null,          // 3D 断层图层组
   intensityData: null,         // 当前加载的烈度等值线数据
-  intensityVisible: true,      // 烈度图有数据时默认显示
+  intensityVisible: false,     // 烈度图层默认不展示
   intensityGroup3d: null,      // 3D 烈度等值线图层组
   intensityLabels: [],         // 烈度等值线数值标注锚点（2D/3D 共用）
   datePickerTarget: null       // 当前打开的日期输入框
@@ -54,15 +55,10 @@ const API_CONFIG = {
   // 备用方案：Vercel 代理
   wolfx: '/api/wolfx',
   usgs: '/api/usgs',
-  // 世界边界数据 (Natural Earth Data)
-  worldBorders: 'https://raw.githubusercontent.com/georgique/world-geojson/master/countries/all.json',
-  // 中国边界数据 - 使用 HTTPS
-  chinaBorder: 'https://geojson.cn/api/data/china.json',
-  chinaProvinces: 'https://geojson.cn/api/data/china-provinces.json',
-  // 备用世界边界数据（如果主源失败）
-  worldBordersBackup: 'https://raw.githubusercontent.com/datasets/geo-boundaries-world-110m/master/countries.geojson',
-  // 全球海岸线（Natural Earth 1:110m 陆地边界，TopoJSON）
-  coastlines: 'https://unpkg.com/world-atlas@2/land-110m.json'
+  // 中国省级边界（本地标准数据，含台湾省、港澳及南海断续线，避免外部接口 404 与国界画法风险）
+  chinaProvinces: './data/china-provinces.json',
+  // 全球自然海岸线（本地 Natural Earth 1:110m 陆地拓扑，物理海岸线不含政治国界）
+  coastlines: './data/land-110m.json'
 };
 
 // Mapbox 配置
@@ -95,10 +91,7 @@ async function init() {
     await initGlobe();
     console.log('3D地球初始化完成');
 
-    // 活动断裂带图层：本地数据，异步加载不阻塞首屏
-    loadFaultData().catch(err => {
-      console.warn('活动断裂带数据加载失败:', err);
-    });
+    // 活动断裂带默认关闭：改为首次点击「断层」按钮时按需加载，避免首屏下载与建模阻塞主线程
 
     // 2D 地图改为首次切换到 2D 模式时再加载，缩短 3D 首屏时间
     console.log('3.5. 2D地图改为按需加载');
@@ -445,6 +438,24 @@ async function loadFaultData() {
   console.log(`[断层] 已加载 ${state.faults.length} 条活动断层`);
 }
 
+let faultLoadPromise = null;
+function ensureFaultData() {
+  if (state.faults.length > 0) return Promise.resolve();
+  if (faultLoadPromise) return faultLoadPromise;
+  const btn = document.getElementById('map-fault-toggle');
+  if (btn) btn.classList.add('loading');
+  faultLoadPromise = loadFaultData()
+    .catch(err => {
+      console.warn('活动断裂带数据加载失败:', err);
+      faultLoadPromise = null; // 失败后允许重试
+    })
+    .finally(() => {
+      if (btn) btn.classList.remove('loading');
+      updateFaultToggleUI();
+    });
+  return faultLoadPromise;
+}
+
 function setSpherePoint(v, lat, lng, radius) {
   const phi = (90 - lat) * Math.PI / 180;
   const theta = (lng + 180) * Math.PI / 180;
@@ -506,9 +517,11 @@ function renderFaults3D() {
       opacity: OPACITY[grade],
       depthWrite: false
     });
-    group.add(new THREE.LineSegments(geometry, material));
+    const lines = new THREE.LineSegments(geometry, material);
+    lines.userData.grade = grade;
+    group.add(lines);
   });
-  group.visible = state.faultsVisible;
+  updateFaultTypeVisibility();
 }
 
 function renderFaults2D() {
@@ -520,7 +533,7 @@ function renderFaults2D() {
     type: 'FeatureCollection',
     features: state.faults.map(f => ({
       type: 'Feature',
-      properties: { name: f.n, grade: f.g || 0 },
+      properties: { name: f.n || '', grade: f.g || 0 },
       geometry: { type: 'LineString', coordinates: f.c }
     }))
   };
@@ -549,15 +562,50 @@ function renderFaults2D() {
     });
   }
   map.setLayoutProperty('cn-faults-line', 'visibility', state.faultsVisible ? 'visible' : 'none');
+  updateFaultTypeVisibility();
 }
 
 function toggleFaultLayer() {
   state.faultsVisible = !state.faultsVisible;
-  if (state.faultGroup3d) state.faultGroup3d.visible = state.faultsVisible;
-  if (state.map2d?.getLayer('cn-faults-line')) {
-    state.map2d.setLayoutProperty('cn-faults-line', 'visibility', state.faultsVisible ? 'visible' : 'none');
-  }
+  updateFaultTypeVisibility();
   updateFaultToggleUI();
+}
+
+// 按活动时代分级构造 Mapbox 过滤条件（用显式 == 比较，避免数组字面量解析歧义）
+function buildFaultGradeFilter() {
+  const conds = [];
+  for (let g = 0; g < 4; g++) {
+    if (state.faultGradeVisible[g]) conds.push(['==', ['get', 'grade'], g]);
+  }
+  return conds.length ? ['any', ...conds] : ['==', ['get', 'grade'], -1];
+}
+
+// 同步断层各活动时代类型的显隐（2D 图层过滤 + 3D 子组显隐 + 图例置灰态）
+function updateFaultTypeVisibility() {
+  if (state.faultGroup3d) {
+    state.faultGroup3d.visible = state.faultsVisible;
+    state.faultGroup3d.children.forEach(child => {
+      const grade = child.userData?.grade ?? 0;
+      child.visible = !!state.faultGradeVisible[grade];
+    });
+  }
+  const map = state.map2d;
+  if (map?.getLayer('cn-faults-line')) {
+    map.setFilter('cn-faults-line', buildFaultGradeFilter());
+    map.setLayoutProperty('cn-faults-line', 'visibility', state.faultsVisible ? 'visible' : 'none');
+  }
+  document.querySelectorAll('[data-fault-grade]').forEach(el => {
+    const grade = Number(el.dataset.faultGrade);
+    const on = !!state.faultGradeVisible[grade];
+    el.classList.toggle('fault-grade-off', !on);
+    el.setAttribute('aria-pressed', String(on));
+  });
+}
+
+function toggleFaultGrade(grade) {
+  if (grade < 0 || grade > 3 || !Number.isInteger(grade)) return;
+  state.faultGradeVisible[grade] = !state.faultGradeVisible[grade];
+  updateFaultTypeVisibility();
 }
 
 function updateFaultToggleUI() {
@@ -567,13 +615,12 @@ function updateFaultToggleUI() {
   btn.setAttribute('aria-pressed', String(state.faultsVisible));
   btn.title = state.faultsVisible ? '隐藏活动断裂带（年代越远越透明）' : '显示活动断裂带（年代越远越透明）';
   updateLegendVisibility();
-  updateDataInfoUI();
 }
 
 // 图层图例随图层显隐：断裂带 / 烈度等值线仅在对应图层开启且有数据时显示
 function updateLegendVisibility() {
   const showFault = state.faultsVisible && state.faults.length > 0;
-  const showIntensity = state.intensityVisible && !!state.intensityData;
+  const showIntensity = isIntensityLayerShown();
   document.querySelectorAll('[data-legend-layer="fault"]').forEach(el => {
     el.style.display = showFault ? 'flex' : 'none';
   });
@@ -582,18 +629,36 @@ function updateLegendVisibility() {
   });
 }
 
-// 角落数据说明卡片：打开烈度/断层图层时显示对应定义、数据来源与官方链接
-function updateDataInfoUI() {
-  const card = document.getElementById('data-info-card');
-  if (!card) return;
-  const showIntensity = state.intensityVisible && !!state.intensityData;
-  const showFault = state.faultsVisible && state.faults.length > 0;
-  card.hidden = !(showIntensity || showFault);
-  card.querySelectorAll('[data-info-section]').forEach(sec => {
-    sec.hidden = sec.dataset.infoSection === 'intensity' ? !showIntensity : !showFault;
+// 数据说明弹窗：仅由左下角图标按钮手动打开/关闭，与断层、烈度图层开关无关
+function openDataInfoModal() {
+  const modal = document.getElementById('data-info-modal');
+  const backdrop = document.getElementById('data-info-backdrop');
+  const btn = document.getElementById('data-info-btn');
+  if (!modal || !backdrop) return;
+  modal.querySelectorAll('[data-info-section]').forEach(sec => {
+    sec.hidden = false;
   });
-  const official = card.querySelector('[data-official-intensity-links]');
+  const official = modal.querySelector('[data-official-intensity-links]');
   if (official) official.hidden = state.intensityData?.eventId !== '20261214051319';
+  modal.hidden = false;
+  backdrop.hidden = false;
+  if (btn) {
+    btn.classList.add('active');
+    btn.setAttribute('aria-expanded', 'true');
+  }
+}
+
+function closeDataInfoModal() {
+  const modal = document.getElementById('data-info-modal');
+  const backdrop = document.getElementById('data-info-backdrop');
+  const btn = document.getElementById('data-info-btn');
+  if (!modal || !backdrop || modal.hidden) return;
+  modal.hidden = true;
+  backdrop.hidden = true;
+  if (btn) {
+    btn.classList.remove('active');
+    btn.setAttribute('aria-expanded', 'false');
+  }
 }
 
 /* ============================================================
@@ -823,7 +888,7 @@ function renderIntensityLabelsInto(layer, key) {
  */
 function layoutIntensityLabels(layer, key, project, cw, ch) {
   if (!layer) return;
-  if (!state.intensityVisible || !state.intensityData) {
+  if (!isIntensityLayerShown()) {
     layer.style.display = 'none';
     return;
   }
@@ -937,7 +1002,7 @@ function updateIntensityLabels2D() {
   const map = state.map2d;
   const layer = document.getElementById('intensity-labels-2d');
   if (!map || !layer) return;
-  if (!state.intensityVisible || !state.intensityData || map.getZoom() < INTENSITY_LABEL_MIN_ZOOM) {
+  if (!isIntensityLayerShown() || map.getZoom() < INTENSITY_LABEL_MIN_ZOOM) {
     layer.style.display = 'none';
     return;
   }
@@ -963,7 +1028,7 @@ function updateIntensityLabels3D() {
   const globe = state.globe;
   const layer = document.getElementById('intensity-labels-3d');
   if (!globe || !layer) return;
-  if (state.mapMode === '2d' || !state.intensityVisible || !state.intensityData) {
+  if (state.mapMode === '2d' || !isIntensityLayerShown()) {
     layer.style.display = 'none';
     return;
   }
@@ -1047,7 +1112,7 @@ function renderIntensityLayers() {
       const material = new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.95 });
       group.add(new THREE.LineSegments(geometry, material));
     }
-    group.visible = state.intensityVisible;
+    group.visible = isIntensityLayerShown();
   }
 
   // 2D：按 INT 分级填充 + 描边
@@ -1079,7 +1144,7 @@ function renderIntensityLayers() {
       });
     }
     ['cenc-intensity-fill', 'cenc-intensity-line'].forEach(id => {
-      map.setLayoutProperty(id, 'visibility', state.intensityVisible ? 'visible' : 'none');
+      map.setLayoutProperty(id, 'visibility', isIntensityLayerShown() ? 'visible' : 'none');
     });
     // 2D 烈度数值标注（HTML 覆盖层，随地图平移缩放更新）
     renderIntensityLabels2D();
@@ -1089,57 +1154,93 @@ function renderIntensityLayers() {
   if (state.globe) renderIntensityLabels3D();
 }
 
-function toggleIntensityLayer() {
-  state.intensityVisible = !state.intensityVisible;
-  if (state.intensityGroup3d) state.intensityGroup3d.visible = state.intensityVisible;
+// 查找当前烈度图层数据对应的地震点位（eventId 为发震时刻 14 位产品号）
+function findIntensityEvent(list) {
+  const d = state.intensityData;
+  if (!d || !Array.isArray(list)) return null;
+  return list.find(eq => d.eventId && productIdFromTime(eq.time || eq.timeStr) === String(d.eventId))
+    || list.find(eq => d.time && d.place && (eq.timeStr || '') === d.time && eq.place === d.place)
+    || null;
+}
+
+// 烈度与地震点位绑定：只有对应点位当前显示在地图上时，烈度图层才显示
+function isIntensityLayerShown() {
+  return !!(state.intensityVisible && state.intensityData && findIntensityEvent(state.filteredEarthquakes));
+}
+
+// 统一同步烈度等值线（2D/3D）、数值标注与图例显隐
+function syncIntensityVisibility() {
+  const visible = isIntensityLayerShown();
+  if (state.intensityGroup3d) state.intensityGroup3d.visible = visible;
   const map = state.map2d;
   if (map?.getLayer('cenc-intensity-fill')) {
     ['cenc-intensity-fill', 'cenc-intensity-line'].forEach(id => {
-      map.setLayoutProperty(id, 'visibility', state.intensityVisible ? 'visible' : 'none');
+      map.setLayoutProperty(id, 'visibility', visible ? 'visible' : 'none');
     });
   }
   updateIntensityLabels2D();
   updateIntensityLabels3D();
+  updateLegendVisibility();
+}
+
+let intensityToastTimer = null;
+function showIntensityToast(title = '当前无烈度数据', sub = '当前所选时间范围内无点位拥有烈度信息') {
+  const toast = document.getElementById('intensity-toast');
+  if (!toast) return;
+  const titleEl = toast.querySelector('.intensity-toast-title');
+  const subEl = toast.querySelector('.intensity-toast-sub');
+  if (titleEl) titleEl.textContent = title;
+  if (subEl) subEl.textContent = sub;
+  if (intensityToastTimer) clearTimeout(intensityToastTimer);
+  toast.hidden = false;
+  // 触发重排以重播淡入动画
+  void toast.offsetWidth;
+  toast.classList.add('show');
+  intensityToastTimer = setTimeout(hideIntensityToast, 3500);
+}
+
+function hideIntensityToast() {
+  const toast = document.getElementById('intensity-toast');
+  if (intensityToastTimer) {
+    clearTimeout(intensityToastTimer);
+    intensityToastTimer = null;
+  }
+  if (toast) {
+    toast.classList.remove('show');
+    toast.hidden = true;
+  }
+}
+
+function toggleIntensityLayer() {
+  state.intensityVisible = !state.intensityVisible;
+  // 关闭烈度开关时，若「当前无烈度数据」提示正在显示则同步收起
+  if (!state.intensityVisible) hideIntensityToast();
+  syncIntensityVisibility();
   updateIntensityToggleUI();
 }
 
 function updateIntensityToggleUI() {
   const btn = document.getElementById('map-intensity-toggle');
   if (!btn) return;
-  const active = state.intensityVisible && !!state.intensityData;
+  const active = state.intensityVisible;
   btn.classList.toggle('active', active);
   btn.setAttribute('aria-pressed', String(active));
-  btn.title = active ? '隐藏烈度等值线（CENC）' : '显示烈度等值线（CENC）';
+  if (!state.intensityVisible) {
+    btn.title = '显示烈度等值线（CENC）';
+  } else if (!isIntensityLayerShown()) {
+    btn.title = '当前筛选/时间范围内无对应地震点位，烈度等值线暂不显示';
+  } else {
+    btn.title = '隐藏烈度等值线（CENC）';
+  }
   updateLegendVisibility();
-  updateDataInfoUI();
 }
 
 /**
  * 加载边界数据
  */
 async function loadBorderData() {
-  try {
-    // 加载世界边界
-    const worldResponse = await fetch(API_CONFIG.worldBorders);
-    if (worldResponse.ok) {
-      state.worldBorders = await worldResponse.json();
-      if (state.globe) {
-        renderWorldBorders();
-      }
-    }
-  } catch (e) {
-    console.warn('世界边界数据加载失败:', e);
-  }
-  
-  try {
-    // 加载中国边界
-    const chinaResponse = await fetch(API_CONFIG.chinaBorder);
-    if (chinaResponse.ok) {
-      state.chinaBorders = await chinaResponse.json();
-    }
-  } catch (e) {
-    console.warn('中国边界数据加载失败:', e);
-  }
+  // 中国国界/省界改为本地标准数据预载（聚焦中国时立即可见；不加载外部 404 且国界画法不合规的第三方国界数据）
+  await loadChinaProvinces().catch(err => console.warn('中国边界预载失败:', err));
 }
 
 /**
@@ -1147,45 +1248,57 @@ async function loadBorderData() {
  * 使用 Natural Earth 1:110m 陆地数据（TopoJSON），只画外环，避免把内陆湖当成海岸线
  */
 async function loadCoastlines() {
-  if (!window.topojson || !state.globe) return;
+  if (!window.topojson || !state.globe || state.globe.coastlinesGroup) return;
 
-  const response = await fetch(API_CONFIG.coastlines);
-  if (!response.ok) throw new Error('HTTP ' + response.status);
+  try {
+    const response = await fetch(API_CONFIG.coastlines);
+    if (!response.ok) throw new Error('HTTP ' + response.status);
 
-  const topology = await response.json();
-  const land = window.topojson.feature(topology, topology.objects.land);
-  if (!land) return;
+    const topology = await response.json();
+    const land = window.topojson.feature(topology, topology.objects.land);
+    if (!land) return;
 
-  // world-atlas 的 land 是 GeometryCollection，feature() 返回 FeatureCollection
-  const features = land.type === 'FeatureCollection' ? land.features : [land];
+    // world-atlas 的 land 是 GeometryCollection，feature() 返回 FeatureCollection
+    const features = land.type === 'FeatureCollection' ? land.features : [land];
 
-  const coastGroup = new THREE.Group();
-  const material = new THREE.LineBasicMaterial({
-    color: 0x6fe3ff,
-    transparent: true,
-    opacity: 0.55
-  });
+    // 合并所有海岸线为单个 LineSegments（一次 draw call），避免上百个独立 LineLoop 对象
+    const positions = [];
+    features.forEach((feature) => {
+      const geometry = feature.geometry;
+      if (!geometry) return;
 
-  let count = 0;
-  features.forEach((feature) => {
-    const geometry = feature.geometry;
-    if (!geometry) return;
+      const polygons = geometry.type === 'MultiPolygon'
+        ? geometry.coordinates
+        : [geometry.coordinates];
 
-    const polygons = geometry.type === 'MultiPolygon'
-      ? geometry.coordinates
-      : [geometry.coordinates];
-
-    polygons.forEach((polygon) => {
-      if (!polygon || !polygon[0] || polygon[0].length < 2) return;
-      const points = polygon[0].map(([lng, lat]) => latLngToVector3(lat, lng, 1.004));
-      coastGroup.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(points), material));
-      count++;
+      polygons.forEach((polygon) => {
+        if (!polygon || !polygon[0] || polygon[0].length < 2) return;
+        const ring = polygon[0];
+        let prev = latLngToVector3(ring[0][1], ring[0][0], 1.004);
+        for (let i = 1; i < ring.length; i++) {
+          const curr = latLngToVector3(ring[i][1], ring[i][0], 1.004);
+          positions.push(prev.x, prev.y, prev.z, curr.x, curr.y, curr.z);
+          prev = curr;
+        }
+      });
     });
-  });
 
-  state.globe.coastlinesGroup = coastGroup;
-  state.globe.earthGroup.add(coastGroup);
-  console.log(`✓ 全球海岸线加载完成（${count} 个陆地轮廓）`);
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    const material = new THREE.LineBasicMaterial({
+      color: 0x6fe3ff,
+      transparent: true,
+      opacity: 0.55
+    });
+    const coastGroup = new THREE.Group();
+    coastGroup.add(new THREE.LineSegments(geometry, material));
+
+    state.globe.coastlinesGroup = coastGroup;
+    state.globe.earthGroup.add(coastGroup);
+    console.log('✓ 全球海岸线本地加载完成（合并为 1 个绘制批次）');
+  } catch (e) {
+    console.warn('海岸线数据加载失败:', e);
+  }
 }
 
 /**
@@ -1402,7 +1515,7 @@ async function initGlobe() {
 
   // 烈度等值线组
   const intensityGroup3d = new THREE.Group();
-  intensityGroup3d.visible = state.intensityVisible;
+  intensityGroup3d.visible = isIntensityLayerShown();
   earthGroup.add(intensityGroup3d);
   state.intensityGroup3d = intensityGroup3d;
 
@@ -1795,47 +1908,52 @@ async function createCanvasSatelliteTexture() {
  * 异步为地球应用卫星影像、凹凸图和夜景层
  * 任何一张纹理失败或超时都不影响地球正常显示
  */
-async function applyEarthTextures(material, group, loader) {
-  try {
-    const texture = await loadSatelliteTexture(loader);
-    if (texture && material) {
-      material.map = texture;
-      material.color.set(0xffffff);
-      material.emissive.set(0x1a1a2e);
-      material.emissiveIntensity = 0.1;
-      material.needsUpdate = true;
-    }
-  } catch (e) {
-    console.warn('卫星影像纹理加载失败，保留纯色地球');
-  }
+function applyEarthTextures(material, group, loader) {
+  // 三张压缩 WebP 纹理本地同源部署（合计约 300KB），并行请求互不阻塞；
+  // 保留远端地址作为极端情况下的快速兜底（超时缩短到 5s，避免长时间白等）
+  const texturePromise = (localUrl, remoteUrls = []) => {
+    return loadTexture(loader, [localUrl, ...remoteUrls], 5000);
+  };
 
-  loadTexture(loader, [
-    'https://unpkg.com/three-globe/example/img/earth-topology.png',
-    'https://raw.githubusercontent.com/vasturiano/three-globe/master/example/img/earth-topology.png'
-  ])
-    .then((bumpMap) => {
-      if (!bumpMap || !material) return;
-      material.bumpMap = bumpMap;
-      material.bumpScale = 0.02;
-      material.needsUpdate = true;
-    })
-    .catch(() => {});
+  // 1. 卫星主纹理（立即发起）
+  texturePromise('./assets/textures/earth-blue-marble.webp', [
+    'https://cdn.jsdelivr.net/gh/vasturiano/three-globe/example/img/earth-blue-marble.jpg',
+    'https://unpkg.com/three-globe/example/img/earth-blue-marble.jpg'
+  ]).then((texture) => {
+    if (!texture || !material) return;
+    material.map = texture;
+    material.color.set(0xffffff);
+    material.emissive.set(0x1a1a2e);
+    material.emissiveIntensity = 0.1;
+    material.needsUpdate = true;
+  }).catch((e) => console.warn('卫星影像纹理加载失败，保留纯色地球:', e?.message));
 
-  loadTexture(loader, ['https://unpkg.com/three-globe/example/img/earth-night.jpg'])
-    .then((nightTexture) => {
-      if (!nightTexture) return;
-      const nightLayer = new THREE.Mesh(
-        new THREE.SphereGeometry(1.001, 64, 64),
-        new THREE.MeshBasicMaterial({
-          map: nightTexture,
-          transparent: true,
-          opacity: 0.6,
-          blending: THREE.AdditiveBlending
-        })
-      );
-      group.add(nightLayer);
-    })
-    .catch(() => {});
+  // 2. 凹凸纹理（与主纹理同时并行发起，不等待主纹理完成）
+  texturePromise('./assets/textures/earth-topology.webp', [
+    'https://cdn.jsdelivr.net/gh/vasturiano/three-globe/master/example/img/earth-topology.png'
+  ]).then((bumpMap) => {
+    if (!bumpMap || !material) return;
+    material.bumpMap = bumpMap;
+    material.bumpScale = 0.02;
+    material.needsUpdate = true;
+  }).catch(() => {});
+
+  // 3. 夜景纹理（与主纹理同时并行发起）
+  texturePromise('./assets/textures/earth-night.webp', [
+    'https://cdn.jsdelivr.net/gh/vasturiano/three-globe/master/example/img/earth-night.jpg'
+  ]).then((nightTexture) => {
+    if (!nightTexture) return;
+    const nightLayer = new THREE.Mesh(
+      new THREE.SphereGeometry(1.001, 64, 64),
+      new THREE.MeshBasicMaterial({
+        map: nightTexture,
+        transparent: true,
+        opacity: 0.6,
+        blending: THREE.AdditiveBlending
+      })
+    );
+    group.add(nightLayer);
+  }).catch(() => {});
 }
 
 /**
@@ -2019,49 +2137,58 @@ function checkChinaFocus() {
 /**
  * 加载中国省份边界
  */
-async function loadChinaProvinces() {
-  if (!state.globe) return;
-  
-  try {
-    const response = await fetch(API_CONFIG.chinaProvinces);
-    if (!response.ok) return;
-    
-    const data = await response.json();
-    
-    if (data.features) {
-      data.features.forEach(feature => {
-        if (feature.geometry.type === 'Polygon') {
-          feature.geometry.coordinates.forEach(ring => {
-            const points = ring.map(coord => latLngToVector3(coord[1], coord[0], 1.002));
-            const geometry = new THREE.BufferGeometry().setFromPoints(points);
-            const material = new THREE.LineBasicMaterial({
-              color: 0xffaa00,
-              transparent: true,
-              opacity: 0.6
-            });
-            const line = new THREE.Line(geometry, material);
-            state.globe.chinaBordersGroup.add(line);
-          });
-        } else if (feature.geometry.type === 'MultiPolygon') {
-          feature.geometry.coordinates.forEach(polygon => {
-            polygon.forEach(ring => {
-              const points = ring.map(coord => latLngToVector3(coord[1], coord[0], 1.002));
-              const geometry = new THREE.BufferGeometry().setFromPoints(points);
-              const material = new THREE.LineBasicMaterial({
-                color: 0xffaa00,
-                transparent: true,
-                opacity: 0.6
-              });
-              const line = new THREE.Line(geometry, material);
-              state.globe.chinaBordersGroup.add(line);
-            });
-          });
+let chinaProvincesLoadPromise = null;
+function loadChinaProvinces() {
+  if (!state.globe) return Promise.resolve();
+  if (state.globe.chinaBordersGroup.children.length > 0) return Promise.resolve();
+  if (chinaProvincesLoadPromise) return chinaProvincesLoadPromise;
+
+  chinaProvincesLoadPromise = (async () => {
+    try {
+      const response = await fetch(API_CONFIG.chinaProvinces);
+      if (!response.ok) return;
+
+      const data = await response.json();
+      const positions = [];
+      const pushRing = (ring) => {
+        if (!ring || ring.length < 2) return;
+        let prev = latLngToVector3(ring[0][1], ring[0][0], 1.002);
+        for (let i = 1; i < ring.length; i++) {
+          const curr = latLngToVector3(ring[i][1], ring[i][0], 1.002);
+          positions.push(prev.x, prev.y, prev.z, curr.x, curr.y, curr.z);
+          prev = curr;
+        }
+      };
+
+      (data.features || []).forEach(feature => {
+        const g = feature.geometry;
+        if (!g) return;
+        if (g.type === 'Polygon') {
+          g.coordinates.forEach(pushRing);
+        } else if (g.type === 'MultiPolygon') {
+          g.coordinates.forEach(poly => poly.forEach(pushRing));
         }
       });
+
+      if (positions.length) {
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+        const material = new THREE.LineBasicMaterial({
+          color: 0x6e849b,
+          transparent: true,
+          opacity: 0.45
+        });
+        // 合并为单个 LineSegments（含国界、省界与南海断续线），只占 1 次 draw call
+        state.globe.chinaBordersGroup.add(new THREE.LineSegments(geometry, material));
+      }
+    } catch (e) {
+      console.warn('加载省份数据失败:', e);
+    } finally {
+      chinaProvincesLoadPromise = null;
     }
-  } catch (e) {
-    console.warn('加载省份数据失败:', e);
-  }
+  })();
+
+  return chinaProvincesLoadPromise;
 }
 
 /**
@@ -2070,8 +2197,15 @@ async function loadChinaProvinces() {
 function updateGlobeMarkers(earthquakes) {
   if (!state.globe) return;
 
-  // 清除旧标记（涟漪现在是标记的子对象，一起被移除）
+  // 清除旧标记（涟漪是标记的子对象；同步释放几何体和材质，避免反复筛选造成 GPU 显存泄漏）
   state.globe.markers.forEach(marker => {
+    marker.traverse(obj => {
+      if (obj.geometry) obj.geometry.dispose();
+      if (obj.material) {
+        if (Array.isArray(obj.material)) obj.material.forEach(m => m.dispose());
+        else obj.material.dispose();
+      }
+    });
     state.globe.markersGroup.remove(marker);
   });
   state.globe.markers = [];
@@ -2765,14 +2899,55 @@ function bindEvents() {
   const intensityToggleBtn = document.getElementById('map-intensity-toggle');
 
   if (faultToggleBtn) {
-    faultToggleBtn.addEventListener('click', toggleFaultLayer);
-  }
-  if (intensityToggleBtn) {
-    intensityToggleBtn.addEventListener('click', () => {
-      if (!state.intensityData) loadIntensityData();
-      toggleIntensityLayer();
+    faultToggleBtn.addEventListener('click', () => {
+      toggleFaultLayer();
+      if (state.faultsVisible) ensureFaultData();
     });
   }
+  if (intensityToggleBtn) {
+    intensityToggleBtn.addEventListener('click', async () => {
+      const opening = !state.intensityVisible;
+      if (opening && !state.intensityData) await loadIntensityData();
+      toggleIntensityLayer();
+      if (opening && !isIntensityLayerShown()) {
+        showIntensityToast();
+      }
+    });
+  }
+  document.getElementById('intensity-toast')?.addEventListener('click', hideIntensityToast);
+
+  // 断层图例：点击某个活动时代类型切换该类型的显示/隐藏
+  document.querySelectorAll('[data-fault-grade]').forEach(el => {
+    const activate = () => toggleFaultGrade(Number(el.dataset.faultGrade));
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      activate();
+    });
+    el.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        e.stopPropagation();
+        activate();
+      }
+    });
+  });
+
+  // 数据说明弹窗：图标按钮打开，关闭按钮 / 遮罩 / Esc 关闭
+  const dataInfoBtn = document.getElementById('data-info-btn');
+  const dataInfoClose = document.getElementById('data-info-close');
+  const dataInfoBackdrop = document.getElementById('data-info-backdrop');
+  if (dataInfoBtn) {
+    dataInfoBtn.addEventListener('click', () => {
+      const modal = document.getElementById('data-info-modal');
+      if (modal && modal.hidden) openDataInfoModal();
+      else closeDataInfoModal();
+    });
+  }
+  if (dataInfoClose) dataInfoClose.addEventListener('click', closeDataInfoModal);
+  if (dataInfoBackdrop) dataInfoBackdrop.addEventListener('click', closeDataInfoModal);
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeDataInfoModal();
+  });
 
   // 地图模式切换
   if (mode3dBtn) {
@@ -3373,12 +3548,17 @@ function filterAndDisplay() {
 
   // 更新地球标记
   const allFiltered = [...state.domesticQuakes, ...state.overseasQuakes];
+  state.filteredEarthquakes = allFiltered;
   updateGlobeMarkers(allFiltered);
 
   // 更新2D地图标记
   if (state.map2d) {
     renderMap2DMarkers(allFiltered);
   }
+
+  // 点位显隐变化后同步烈度等值线：对应点位不显示时不显示烈度
+  syncIntensityVisibility();
+  updateIntensityToggleUI();
 
   displayQuakeList();
   updateStats();
